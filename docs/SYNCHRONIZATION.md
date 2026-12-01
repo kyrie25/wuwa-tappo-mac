@@ -47,6 +47,12 @@ Both official 1.0.5 installers were retrieved, pinned by SHA-256 and size, and e
 
 Both regions add native commands for Reset App, counter archive retrieval, network diagnostics and hiding the toast overlay. Six shortcut actions are now available, and the old three-action settings load with the additional actions disabled. The native window bridge honors explicit target monitor bounds during display-switch recovery. Network fixtures cover the new random public-room join and room-visibility requests. The previously accepted login, countdown, Gallery and updater behavior is checked against both regenerated bundles. See [the macOS adaptation record](MAC_PORT.md) for implementation and validation limits.
 
+## Official 1.0.6 compatibility
+
+Both official 1.0.6 installers passed extraction and introduced two frontend events. The Settings panel sends separate character and accessory toggles for random outfits and an integer emote probability from 0 to 50 percent. The main window receives these through the existing Tauri event bridge. The native command set and runtime constants match 1.0.5.
+
+The regional network contracts now include the official outfit-preset edit request. The compatibility checks use the extracted 1.0.6 bundles to validate both settings payloads, the preset request and the existing Mac login and updater adaptations. Editing presets on a real account remains a hands-on check.
+
 ## Automatic compatible updates
 
 After extraction, Sync compares the full observed frontend inventory with its accepted regional fixture. Only the version field may differ. Changed commands, events, call sites, runtime constants or other inventory data require review; automation does not accept those changes. Official version rollbacks also require review.

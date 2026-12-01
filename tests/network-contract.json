@@ -1,12 +1,12 @@
 {
   "schemaVersion": 2,
-  "application": "WuwaTappo-cn 1.0.5",
+  "application": "WuwaTappo-cn 1.0.6",
   "region": "CN",
   "source": {
-    "main": "index-BelNnexT.js",
-    "room": "index-BGIVWra7.js",
-    "login": "useLogin-Czal3z48.js",
-    "loginView": "login-D7Mrat3T.js"
+    "main": "index-xsA2MGQ8.js",
+    "room": "index-BIjyJvO4.js",
+    "login": "useLogin-C3_W3LAq.js",
+    "loginView": "login-BrmTnfVB.js"
   },
   "http": {
     "baseUrl": "https://api-mc-wuwatappo.kurogames-global.com",
@@ -129,6 +129,16 @@
         "method": "POST",
         "path": "/api/frontend/presets",
         "parameters": [
+          "character_asset_id",
+          "accessory_asset_id",
+          "emote_asset_ids"
+        ]
+      },
+      {
+        "method": "PUT",
+        "path": "/api/frontend/presets",
+        "parameters": [
+          "preset_id",
           "character_asset_id",
           "accessory_asset_id",
           "emote_asset_ids"
@@ -342,9 +352,9 @@
       "installerUrl",
       "requiresManualDownload"
     ],
-    "windowsInstallerFilename": "WuwaTappo-cn_1.0.5_x64-setup.exe",
-    "windowsInstallerUrl": "https://mc-wuwatappo.kurogames-global.com/app/b0d67b48-5924-45cb-89a2-e20cb95f5c0f/WuwaTappo-cn_1.0.5_x64-setup.exe",
-    "updateVersion": "1.0.5"
+    "windowsInstallerFilename": "WuwaTappo-cn_1.0.6_x64-setup.exe",
+    "windowsInstallerUrl": "https://mc-wuwatappo.kurogames-global.com/app/5d0e6cf8-5e1f-4d91-b03c-6ebc3c14506d/WuwaTappo-cn_1.0.6_x64-setup.exe",
+    "updateVersion": "1.0.6"
   },
   "nativeNetwork": {
     "event": "cat-native-network-status-changed",

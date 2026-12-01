@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
+import { parse } from 'acorn';
 import { getRegionProfile } from '../scripts/regions.mjs';
 import { contract, playerQueryBindings, verifyDomesticSdkAssetBinding, verifyGlobalCallbackBridge, verifySourceContract } from '../scripts/network-smoke.mjs';
 
@@ -84,9 +85,26 @@ test('selected regional network contract matches the locked official frontend', 
   assert.equal(contract.updater.indexPath, `/app/json-host/${profile.updaterHostFile}`);
   const result = await verifySourceContract();
   assert.equal(result.region, profile.region);
-  assert.equal(result.businessEndpoints, 24);
+  assert.equal(result.businessEndpoints, 25);
   assert.equal(result.browserOAuthRequired, profile.region === 'GLOBAL');
   assert.equal(result.tauriHttpPluginUsed, false);
+});
+
+test('actual preset update sends the existing preset ID and full appearance to the regional PUT endpoint', async () => {
+  const main = await readFile(path.join(assets, contract.source.main), 'utf8');
+  const update = parse(main, { sourceType: 'module', ecmaVersion: 'latest' }).body
+    .find(node => node.type === 'FunctionDeclaration' && node.id.name === 'updatePreset');
+  assert.ok(update, 'Preset update function is missing');
+  const preset = { preset_id: 123, character_asset_id: 456, accessory_asset_id: 0, emote_asset_ids: [789] };
+  const requests = [];
+  const result = { id: preset.preset_id };
+  const updatePreset = vm.runInNewContext(main.slice(update.start, update.end) + ';updatePreset', {
+    jsonpClient: { put(path, body, options) { requests.push({ path, body, options }); return result; } },
+  });
+  assert.equal(await updatePreset(preset, 'Could not update preset'), result);
+  assert.deepEqual(JSON.parse(JSON.stringify(requests)), [{
+    path: 'api/frontend/presets', body: preset, options: { errorToastMessage: 'Could not update preset' },
+  }]);
 });
 
 test('regional login semantics remain domestic SDK or state-bound global browser OAuth', () => {
