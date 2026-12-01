@@ -1,12 +1,12 @@
 {
   "schemaVersion": 2,
-  "application": "WuwaTappo-global 1.0.5",
+  "application": "WuwaTappo-global 1.0.6",
   "region": "GLOBAL",
   "source": {
-    "main": "index-IKZpdJJc.js",
-    "room": "index-CUwooNpS.js",
-    "login": "index-IKZpdJJc.js",
-    "loginView": "login-Dm44yW-R.js"
+    "main": "index-0FdLwWnc.js",
+    "room": "index-Cacuf2dR.js",
+    "login": "index-0FdLwWnc.js",
+    "loginView": "login-B2dzVNZs.js"
   },
   "http": {
     "baseUrl": "https://api-wutheringwaves-wuwatappo.kurogames-global.com",
@@ -129,6 +129,16 @@
         "method": "POST",
         "path": "/api/frontend/presets",
         "parameters": [
+          "character_asset_id",
+          "accessory_asset_id",
+          "emote_asset_ids"
+        ]
+      },
+      {
+        "method": "PUT",
+        "path": "/api/frontend/presets",
+        "parameters": [
+          "preset_id",
           "character_asset_id",
           "accessory_asset_id",
           "emote_asset_ids"
@@ -329,9 +339,9 @@
       "installerUrl",
       "requiresManualDownload"
     ],
-    "windowsInstallerFilename": "WuwaTappo-global_1.0.5_x64-setup.exe",
-    "windowsInstallerUrl": "https://wutheringwaves-wuwatappo.kurogames-global.com/app/0953b761-d797-408b-abbf-64e289a0fb7b/WuwaTappo-global_1.0.5_x64-setup.exe",
-    "updateVersion": "1.0.5"
+    "windowsInstallerFilename": "WuwaTappo-global_1.0.6_x64-setup.exe",
+    "windowsInstallerUrl": "https://wutheringwaves-wuwatappo.kurogames-global.com/app/913ef0c2-3449-4d82-89cd-cd345f3e749b/WuwaTappo-global_1.0.6_x64-setup.exe",
+    "updateVersion": "1.0.6"
   },
   "nativeNetwork": {
     "event": "cat-native-network-status-changed",

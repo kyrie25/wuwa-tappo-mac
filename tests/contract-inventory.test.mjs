@@ -14,7 +14,7 @@ test('selected region runtime and Windows installer have separate exhaustive inv
   assert.equal(runtimeCommands.length, 57);
   assert.equal(contract.commands.filter(item => item.kind === 'application' && item.scopes.includes('windows-installer')).length, profile.id === 'cn' ? 9 : 11);
   assert.equal(contract.commands.filter(item => item.kind === 'plugin').length, profile.id === 'cn' ? 116 : 120);
-  assert.equal(contract.events.length, profile.id === 'cn' ? 68 : 69);
+  assert.equal(contract.events.length, profile.id === 'cn' ? 70 : 71);
   assert.equal(contract.sourceApplication.region, profile.region);
   assert.equal(contract.sourceApplication.version, JSON.parse(fs.readFileSync(path.join(root, profile.upstreamLock), 'utf8')).version);
   assert.equal(Object.hasOwn(contract.runtimeConstants, 'authCallbackScheme'), profile.id === 'global');
@@ -71,7 +71,7 @@ test('keyboard and mouse payloads cannot accidentally share a count stream', () 
   assert.deepEqual(find('native-input-sync-failed').payload, { type: 'undefined' });
 });
 
-test('official gamepad consumer counts once, keeps feedback and respects both input guards', () => {
+test('official gamepad consumer counts once, keeps feedback and attempts an emote after both input guards', () => {
   const event = contract.events.find(item => item.name === 'gamepad-button-press');
   assert.deepEqual(event.payload, { type: 'undefined' });
   assert.deepEqual(event.operations, ['listen']);
@@ -85,20 +85,23 @@ test('official gamepad consumer counts once, keeps feedback and respects both in
   const expression = callback.body.body[0].expression;
   assert.equal(expression.operator, '||');
   assert.equal(expression.left.operator, '||');
-  const [count, feedback] = expression.right.expressions;
+  assert.equal(expression.right.expressions.length, 3);
+  const [count, feedback, randomEmote] = expression.right.expressions;
   assert.equal(count.callee.property.name, 'incrementLocalClickCount');
   for (const [firstGuard, secondGuard, expected] of [[false, false, 1], [true, false, 0], [false, true, 0], [true, true, 0]]) {
-    let counts = 0, claps = 0;
+    let counts = 0, claps = 0, emoteAttempts = 0;
     const handler = vm.runInNewContext(source, {
       [site.callee]: (name, listener) => { assert.equal(name, event.name); return listener; },
       [expression.left.left.callee.name]: () => firstGuard,
       [expression.left.right.name]: secondGuard,
       [count.callee.object.name]: { incrementLocalClickCount() { counts += 1; } },
       [feedback.callee.name]: () => { claps += 1; },
+      [randomEmote.callee.name]: () => { emoteAttempts += 1; },
     });
     handler();
     assert.equal(counts, expected);
     assert.equal(claps, expected);
+    assert.equal(emoteAttempts, expected);
   }
 });
 
@@ -122,6 +125,12 @@ test('settings and monitor events preserve their object payload envelopes', () =
   assert.equal(find('cat-settings-pet-scale-drag').properties.active.type, 'boolean');
   assert.equal(find('cat-settings-opacity').properties.opacityPercent.type, 'number');
   assert.equal(find('cat-settings-pet-scale').properties.petScale.type, 'number');
+  assert.deepEqual(find('cat-settings-random-emote-probability').properties, {
+    percent: { type: 'integer', minimum: 0, maximum: 50 },
+  });
+  assert.deepEqual(find('cat-settings-random-outfit').properties, {
+    randomCharacter: { type: 'boolean' }, randomAccessory: { type: 'boolean' },
+  });
   assert.equal(find('cat-main-monitor-switch-layout-request').properties.targetWidth.type, 'number');
   assert.equal(find('cat-main-monitor-switch-finished').properties.requestId.type, 'string');
   const fullscreenShell = runtimeCommands.find(command => command.name === 'set_main_window_fullscreen_shell');

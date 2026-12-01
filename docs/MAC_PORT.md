@@ -8,7 +8,7 @@ Wuwa Tappo is a native Rust/Tauri app using the official regional frontend and a
 
 `scripts/inventory-contract.mjs` and `tests/contracts*.json` describe the unmodified regional frontend's native commands/events. A version change requires reviewing contract differences and reconciling native behavior before accepting new snapshots. Preparation fails explicitly when a required patch no longer matches. Compatible sync changes use reviewed PRs; incompatible changes remain drafts. Installer caches are size/SHA-256 verified and are never released as public assets. See [synchronization](SYNCHRONIZATION.md).
 
-Official 1.0.5 is accepted for both regions. The reviewed inventories cover reset and counter restoration, diagnostics, expanded shortcuts, toast dismissal, and display and pointer events. Regional resource, network and application metadata advance together. Future bundle rebuilds still pass through the full inventory and behavior checks. See [the 1.0.5 compatibility review](SYNCHRONIZATION.md#official-105-compatibility).
+Official 1.0.6 is accepted for both regions. The reviewed inventories cover the new random outfit and emote probability settings alongside the existing native bridge. The Settings and main windows use the existing Tauri event permissions for both updates. Regional resource, network and application metadata advance together. See [the 1.0.6 compatibility review](SYNCHRONIZATION.md#official-106-compatibility).
 
 ## English interface and app identity
 
