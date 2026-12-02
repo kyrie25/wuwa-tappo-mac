@@ -114,6 +114,13 @@ export function patchGlobalAuthListener(source) {
   return source.replace(bridge, wake).replace(current + listener, listener + current);
 }
 
+export function patchMacDisplaySwitch(source) {
+  const lookup = /async function ([$\w]+)\(([$\w]+)\)\{try\{const ([$\w]+)=await \2\.outerPosition\(\),([$\w]+)=await \2\.outerSize\(\),([$\w]+)=\3\.x\+Math\.floor\(\4\.width\/2\),([$\w]+)=\3\.y\+Math\.floor\(\4\.height\/2\);return await ([$\w]+)\(\5,\6\)\?\?await \7\(\3\.x,\3\.y\)\}catch\{return null\}\}/g;
+  if ([...source.matchAll(lookup)].length !== 1) throw new Error('Original display lookup changed; reconcile macOS display switching before building.');
+  return source.replace(lookup, (_, name) =>
+    `async function ${name}(){try{return await window.__TAURI_INTERNALS__.invoke("get_main_display_monitor")}catch{return null}}`);
+}
+
 export function patchMacPanelAssetHost(source, assetsOrigin) {
   const tree = parse(source, { sourceType: 'module', ecmaVersion: 'latest' });
   const targets = [];

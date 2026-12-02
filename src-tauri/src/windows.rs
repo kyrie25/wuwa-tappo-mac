@@ -29,6 +29,7 @@ pub const COMMANDS: &[&str] = &[
     "finish_main_window_monitor_switch",
     "get_app_update_detail",
     "get_main_desktop_safe_area",
+    "get_main_display_monitor",
     "get_main_taskbar_insets",
     "get_maintenance_notice_payload",
     "has_maintenance_notice",
@@ -637,6 +638,12 @@ pub fn dispatch(
             }
         }
         "get_main_desktop_safe_area" => return safe_area(app),
+        "get_main_display_monitor" => {
+            // Resolve the main shell's real screen even when Settings initiated
+            // the switch. Tao's point lookup takes logical screen coordinates.
+            return serde_json::to_value(main_window(app)?.current_monitor().map_err(err)?)
+                .map_err(err);
+        }
         "get_main_taskbar_insets" => return Ok(safe_area(app)?["insets"].clone()),
         "set_overlay_cursor" | "set_native_input_cursor" => {
             let kind = args

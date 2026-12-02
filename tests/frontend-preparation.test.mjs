@@ -5,7 +5,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 import { parse } from 'acorn';
 import { profile, root, findSource } from './frontend-context.mjs';
-import { patchGlobalAuthListener, patchMacLayoutBarriers } from '../scripts/patch-frontend.mjs';
+import { patchGlobalAuthListener, patchMacDisplaySwitch, patchMacLayoutBarriers } from '../scripts/patch-frontend.mjs';
 
 const originalBridge = 'async function onOpenUrl(e){return await listen("deep-link://new-url",t=>{e(t.payload)})}';
 const current = 'try{const t=await getCurrent();t?.length&&handleRawUrls(t)}catch(t){console.warn("[overseas-auth] getCurrent failed:",t)}';
@@ -140,4 +140,43 @@ test('occluded macOS windows use real layout measurements without requiring an a
   assert.equal(frames, 0);
   assert.equal((view.source.match(/requestAnimationFrame/g) ?? []).length - (prepared.match(/requestAnimationFrame/g) ?? []).length, 2);
   assert.throws(() => patchMacLayoutBarriers(''), /Original desktop layout barriers changed/);
+});
+
+test('display switching reads the main window monitor without guessing from physical coordinates', async () => {
+  const view = findSource((_, name) => /^switchDisplayMonitor-[\w-]+\.js$/.test(name));
+  const prepared = await readFile(path.join(root, profile.preparedDir, 'assets', view.name), 'utf8');
+  const findLookup = (source, marker) => {
+    const tree = parse(source, { sourceType: 'module', ecmaVersion: 'latest' });
+    const node = tree.body.find(item => item.type === 'FunctionDeclaration'
+      && source.slice(item.start, item.end).includes(marker));
+    assert.ok(node);
+    return { name: node.id.name, source: source.slice(node.start, node.end) };
+  };
+  const original = findLookup(view.source, 'Math.floor(');
+  const lookupName = original.source.match(/return await ([$\w]+)\(/)[1];
+  const primary = { position: { x: 0, y: 0 }, size: { width: 2940, height: 1912 }, scaleFactor: 2 };
+  const secondary = { position: { x: 2940, y: -162 }, size: { width: 3840, height: 2160 }, scaleFactor: 2 };
+  let mainMonitor = primary;
+  const env = vm.createContext({
+    [lookupName]: (x, y) => [primary, secondary].find(({ position, size, scaleFactor }) =>
+      x >= position.x / scaleFactor && x < (position.x + size.width) / scaleFactor
+      && y >= position.y / scaleFactor && y < (position.y + size.height) / scaleFactor),
+    window: { __TAURI_INTERNALS__: { invoke(command) {
+      assert.equal(command, 'get_main_display_monitor');
+      return mainMonitor;
+    } } },
+  });
+  vm.runInContext(original.source, env);
+  assert.equal(await env[original.name]({
+    outerPosition: async () => primary.position,
+    outerSize: async () => primary.size,
+  }), secondary);
+
+  const patched = findLookup(prepared, '"get_main_display_monitor"');
+  assert.equal(patched.name, original.name);
+  vm.runInContext(patched.source, env);
+  assert.equal(await env[patched.name](), primary);
+  mainMonitor = secondary;
+  assert.equal(await env[patched.name](), secondary);
+  assert.throws(() => patchMacDisplaySwitch(''), /Original display lookup changed/);
 });

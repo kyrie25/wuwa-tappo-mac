@@ -367,8 +367,6 @@ struct Point {
     y: f64,
 }
 
-const KEYBOARD_SAMPLE_INTERVAL: Duration = Duration::from_millis(25);
-const MAX_PACED_KEYBOARD_BACKLOG: u32 = 12;
 const KEYBOARD_ACTIVITY_OPTIONS: NSActivityOptions =
     NSActivityOptions::UserInitiatedAllowingIdleSystemSleep
         .union(NSActivityOptions::LatencyCritical);
@@ -409,16 +407,6 @@ fn counter_delta(previous: u32, current: u32, elapsed: Duration) -> u32 {
     }
 }
 
-fn keyboard_emit_batch(pending: u32) -> u32 {
-    if pending == 0 {
-        0
-    } else if pending > MAX_PACED_KEYBOARD_BACKLOG {
-        pending - MAX_PACED_KEYBOARD_BACKLOG
-    } else {
-        1
-    }
-}
-
 fn dispatch_mouse(
     app: &AppHandle,
     state: &MonitorState,
@@ -446,49 +434,35 @@ fn run_monitor(
     let _activity = ProcessActivity::begin();
     let mut routing = MouseRouting::default();
     let mut sampled = Instant::now();
-    let mut pending_keyboard = 0u32;
-    let mut emit_failed = false;
+    let interval = Duration::from_millis(50);
     state.running.store(true, Ordering::Release);
     if ready.send(()).is_err() {
         state.stop.store(true, Ordering::Release);
     }
     while !state.stop.load(Ordering::Acquire) {
-        let result =
-            match receiver.recv_timeout(KEYBOARD_SAMPLE_INTERVAL.saturating_sub(sampled.elapsed()))
-            {
-                Ok(input) => dispatch_mouse(&app, &state, &mut routing, input),
-                Err(mpsc::RecvTimeoutError::Timeout) => Ok(()),
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            };
+        let result = match receiver.recv_timeout(interval.saturating_sub(sampled.elapsed())) {
+            Ok(input) => dispatch_mouse(&app, &state, &mut routing, input),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         if let Err(error) = result {
             state.error(error);
             break;
         }
         let elapsed = sampled.elapsed();
-        if elapsed >= KEYBOARD_SAMPLE_INTERVAL {
+        if elapsed >= interval {
             let current = keyboard_counter();
             let delta = counter_delta(previous, current, elapsed);
             previous = current;
             sampled = Instant::now();
-            pending_keyboard = pending_keyboard.saturating_add(delta);
-            // Pace multi-key bursts across poll ticks so Vue renders separate
-            // alternating animations while preserving exact total counts.
-            let emit_now = keyboard_emit_batch(pending_keyboard);
-            pending_keyboard -= emit_now;
-            for _ in 0..emit_now {
+            // This existing clap-only consumer preserves official count storage,
+            // reporting gates and pet feedback without inventing key identities.
+            for _ in 0..delta {
                 if let Err(error) = app.emit("global-clap-mouse", ()) {
                     state.error(format!("input_count_delivery_failed: {error}"));
                     state.stop.store(true, Ordering::Release);
-                    emit_failed = true;
                     break;
                 }
-            }
-        }
-    }
-    if !emit_failed {
-        for _ in 0..pending_keyboard {
-            if app.emit("global-clap-mouse", ()).is_err() {
-                break;
             }
         }
     }
@@ -648,7 +622,7 @@ mod tests {
 
     #[test]
     fn cumulative_counters_preserve_bursts_without_replaying_baselines() {
-        let sample = KEYBOARD_SAMPLE_INTERVAL;
+        let sample = Duration::from_millis(50);
         assert_eq!(counter_delta(100, 103, sample), 3);
         assert_eq!(counter_delta(103, 103, sample), 0);
         assert_eq!(counter_delta(u32::MAX - 2, 1, sample), 4);
@@ -665,44 +639,6 @@ mod tests {
         assert!(!KEYBOARD_ACTIVITY_OPTIONS.contains(NSActivityOptions::IdleDisplaySleepDisabled));
         let activity = ProcessActivity::begin();
         drop(activity);
-    }
-
-    #[test]
-    fn keyboard_bursts_pace_into_individual_claps_with_bounded_backlog() {
-        assert_eq!(keyboard_emit_batch(0), 0);
-        assert_eq!(keyboard_emit_batch(1), 1);
-
-        let mut pending = 4;
-        let mut small_burst = Vec::new();
-        while pending > 0 {
-            let emitted = keyboard_emit_batch(pending);
-            pending -= emitted;
-            small_burst.push(emitted);
-        }
-        assert_eq!(small_burst, vec![1, 1, 1, 1]);
-
-        let mut pending = 20;
-        let mut large_burst = Vec::new();
-        while pending > 0 {
-            let emitted = keyboard_emit_batch(pending);
-            pending -= emitted;
-            large_burst.push(emitted);
-        }
-        assert_eq!(large_burst.iter().sum::<u32>(), 20);
-        assert_eq!(large_burst[0], 20 - MAX_PACED_KEYBOARD_BACKLOG);
-        assert_eq!(large_burst.len(), MAX_PACED_KEYBOARD_BACKLOG as usize + 1);
-        assert!(large_burst[1..].iter().all(|&count| count == 1));
-
-        let mut pending = 0;
-        let mut rapid_typing = Vec::new();
-        for delta in [2, 0, 1, 0, 2, 0, 0] {
-            pending += delta;
-            let emitted = keyboard_emit_batch(pending);
-            pending -= emitted;
-            rapid_typing.push(emitted);
-        }
-        assert_eq!(pending, 0);
-        assert_eq!(rapid_typing, vec![1, 1, 1, 0, 1, 1, 0]);
     }
 
     #[test]
