@@ -3,13 +3,18 @@ use security_framework::passwords::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
+pub const UPDATE_HANDOFF_ARG: &str = "--update-session-handoff";
+const MAX_HANDOFF_BYTES: usize = 256 * 1024;
 const ACCOUNT: &str = "webview-session-v1";
 const ITEM_NOT_FOUND: i32 = -25300;
+const AUTH_FAILED: i32 = -25293;
+const INTERACTION_NOT_ALLOWED: i32 = -25308;
 const CHANGE_EVENT: &str = "session://changed";
 const SECURE_STORAGE_KEYS: [&str; 3] = [
     "__KrSDK_USER_TOKEN__",
@@ -17,7 +22,54 @@ const SECURE_STORAGE_KEYS: [&str; 3] = [
     "overseas-pending-role-select",
 ];
 
-fn read_keychain(service: &str) -> Result<Option<Vec<u8>>, String> {
+#[link(name = "Security", kind = "framework")]
+unsafe extern "C" {
+    fn SecKeychainGetUserInteractionAllowed(state: *mut u8) -> i32;
+    fn SecKeychainSetUserInteractionAllowed(state: u8) -> i32;
+}
+
+struct SilentKeychainGuard {
+    previous: u8,
+}
+
+impl SilentKeychainGuard {
+    fn enter() -> Self {
+        let mut previous = 1u8;
+        unsafe {
+            let _ = SecKeychainGetUserInteractionAllowed(&mut previous);
+            let _ = SecKeychainSetUserInteractionAllowed(0);
+        }
+        Self { previous }
+    }
+}
+
+impl Drop for SilentKeychainGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SecKeychainSetUserInteractionAllowed(self.previous);
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SilentReadError {
+    NeedsInteraction,
+    Other(i32),
+}
+
+fn read_keychain_silent(service: &str) -> Result<Option<Vec<u8>>, SilentReadError> {
+    let _guard = SilentKeychainGuard::enter();
+    match get_generic_password(service, ACCOUNT) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.code() == ITEM_NOT_FOUND => Ok(None),
+        Err(error) if matches!(error.code(), AUTH_FAILED | INTERACTION_NOT_ALLOWED) => {
+            Err(SilentReadError::NeedsInteraction)
+        }
+        Err(error) => Err(SilentReadError::Other(error.code())),
+    }
+}
+
+fn read_keychain_interactive(service: &str) -> Result<Option<Vec<u8>>, String> {
     match get_generic_password(service, ACCOUNT) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.code() == ITEM_NOT_FOUND => Ok(None),
@@ -26,6 +78,136 @@ fn read_keychain(service: &str) -> Result<Option<Vec<u8>>, String> {
             error.code()
         )),
     }
+}
+
+fn replace_keychain_item(service: &str, bytes: &[u8]) -> Result<(), String> {
+    // Delete then add so login.keychain-db creates a fresh ACLAuthorizationPartitionID
+    // owned by the current binary's code directory hash (SecItemUpdate keeps the old one).
+    deletion_result(delete_generic_password(service, ACCOUNT))?;
+    set_generic_password(service, ACCOUNT, bytes).map_err(|error| {
+        format!(
+            "Cannot save app sign-in data in Keychain (OSStatus {})",
+            error.code()
+        )
+    })
+}
+
+fn read_with_rehome(
+    service: &str,
+    rehome_on_auth: bool,
+    read_silent: impl Fn(&str) -> Result<Option<Vec<u8>>, SilentReadError>,
+    read_interactive: impl Fn(&str) -> Result<Option<Vec<u8>>, String>,
+    rehome: impl Fn(&str, &[u8]) -> Result<(), String>,
+) -> Result<Option<Vec<u8>>, String> {
+    match read_silent(service) {
+        Ok(bytes) => Ok(bytes),
+        Err(SilentReadError::NeedsInteraction) => {
+            let bytes = read_interactive(service)?;
+            if rehome_on_auth {
+                if let Some(ref data) = bytes {
+                    if serde_json::from_slice::<SessionSnapshot>(data).is_ok() {
+                        if let Err(error) = rehome(service, data) {
+                            eprintln!("Could not re-home app sign-in keychain item: {error}");
+                        }
+                    }
+                }
+            }
+            Ok(bytes)
+        }
+        Err(SilentReadError::Other(code)) => Err(format!(
+            "Cannot open the app sign-in keychain item (OSStatus {code})"
+        )),
+    }
+}
+
+fn read_keychain(service: &str, rehome_on_auth: bool) -> Result<Option<Vec<u8>>, String> {
+    read_with_rehome(
+        service,
+        rehome_on_auth,
+        read_keychain_silent,
+        read_keychain_interactive,
+        replace_keychain_item,
+    )
+}
+
+fn stdin_is_pipe() -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::io::FromRawFd;
+    let stdin_file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(0) });
+    stdin_file
+        .metadata()
+        .is_ok_and(|meta| meta.file_type().is_fifo())
+}
+
+fn validate_cookie(cookie: &SessionCookie) -> Result<(), String> {
+    if cookie.name.is_empty()
+        || cookie
+            .name
+            .bytes()
+            .any(|byte| byte <= 0x20 || b"()<>@,;:\\\"/[]?={}".contains(&byte))
+        || cookie
+            .value
+            .bytes()
+            .any(|byte| byte < 0x20 || byte == 0x7f || byte == b';')
+        || !cookie.path.starts_with('/')
+        || cookie.path.bytes().any(|byte| byte < 0x20 || byte == b';')
+    {
+        return Err("Invalid app session cookie".to_owned());
+    }
+    if let Some(same_site) = &cookie.same_site {
+        if !matches!(same_site.as_str(), "none" | "lax" | "strict")
+            || (same_site == "none" && !cookie.secure)
+        {
+            return Err("Invalid app session cookie SameSite attributes".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_handoff_snapshot(bytes: &[u8], now: i64) -> Option<Vec<u8>> {
+    if bytes.is_empty() || bytes.len() > MAX_HANDOFF_BYTES {
+        return None;
+    }
+    let mut snapshot = serde_json::from_slice::<SessionSnapshot>(bytes).ok()?;
+    for cookie in &snapshot.cookies {
+        validate_cookie(cookie).ok()?;
+    }
+    remove_expired(&mut snapshot, now);
+    snapshot.cookies.retain(|cookie| cookie.expires_at.is_some());
+    snapshot
+        .storage
+        .retain(|key, _| SECURE_STORAGE_KEYS.contains(&key.as_str()));
+    if snapshot.cookies.is_empty() && snapshot.storage.is_empty() {
+        return None;
+    }
+    snapshot.persistence = SessionPersistence::Keychain;
+    let encoded = serde_json::to_vec(&snapshot).ok()?;
+    (encoded.len() <= MAX_HANDOFF_BYTES).then_some(encoded)
+}
+
+fn read_handoff_from_reader(reader: impl Read, now: i64) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take((MAX_HANDOFF_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    sanitize_handoff_snapshot(&bytes, now)
+}
+
+pub fn take_startup_handoff() -> Option<Vec<u8>> {
+    let mut has_handoff = false;
+    let mut session_only = false;
+    for arg in std::env::args().skip(1) {
+        if arg == UPDATE_HANDOFF_ARG {
+            has_handoff = true;
+        } else if arg == "--session-only" {
+            session_only = true;
+        }
+    }
+    if !has_handoff || session_only || !stdin_is_pipe() {
+        return None;
+    }
+    read_handoff_from_reader(std::io::stdin().lock(), now_millis())
 }
 
 fn migrate_keychain(
@@ -135,27 +317,7 @@ fn apply_mutation(
     remove_expired(snapshot, now);
     match mutation {
         SessionMutation::SetCookie { cookie } => {
-            if cookie.name.is_empty()
-                || cookie
-                    .name
-                    .bytes()
-                    .any(|byte| byte <= 0x20 || b"()<>@,;:\\\"/[]?={}".contains(&byte))
-                || cookie
-                    .value
-                    .bytes()
-                    .any(|byte| byte < 0x20 || byte == 0x7f || byte == b';')
-                || !cookie.path.starts_with('/')
-                || cookie.path.bytes().any(|byte| byte < 0x20 || byte == b';')
-            {
-                return Err("Invalid app session cookie".to_owned());
-            }
-            if let Some(same_site) = &cookie.same_site {
-                if !matches!(same_site.as_str(), "none" | "lax" | "strict")
-                    || (same_site == "none" && !cookie.secure)
-                {
-                    return Err("Invalid app session cookie SameSite attributes".to_owned());
-                }
-            }
+            validate_cookie(&cookie)?;
             snapshot
                 .cookies
                 .retain(|current| current.name != cookie.name || current.path != cookie.path);
@@ -242,26 +404,44 @@ impl SessionStore {
         matches!(&self.backend, SessionBackend::Memory)
     }
 
-    pub fn open(
+    pub fn open_with_handoff(
         identifier: impl Into<String>,
         legacy_identifier: &str,
         marker: &Path,
+        handoff: Option<Vec<u8>>,
     ) -> Result<Self, String> {
         let service = format!("{}.session", identifier.into());
-        let bytes = migrate_keychain(
-            &service,
-            &format!("{legacy_identifier}.session"),
-            marker,
-            read_keychain,
-            |bytes| {
-                set_generic_password(&service, ACCOUNT, bytes).map_err(|error| {
-                    format!(
-                        "Cannot migrate app sign-in data in Keychain (OSStatus {})",
-                        error.code()
-                    )
-                })
-            },
-        )?;
+        let bytes = if let Some(handoff_bytes) = handoff {
+            match replace_keychain_item(&service, &handoff_bytes) {
+                Ok(()) => {
+                    if !marker.try_exists().unwrap_or(false) {
+                        if let Some(parent) = marker.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        let _ = std::fs::write(marker, b"1\n");
+                    }
+                    Some(handoff_bytes)
+                }
+                Err(error) => {
+                    eprintln!("Could not adopt update session handoff in Keychain: {error}");
+                    migrate_keychain(
+                        &service,
+                        &format!("{legacy_identifier}.session"),
+                        marker,
+                        |svc| read_keychain(svc, svc == service),
+                        |bytes| replace_keychain_item(&service, bytes),
+                    )?
+                }
+            }
+        } else {
+            migrate_keychain(
+                &service,
+                &format!("{legacy_identifier}.session"),
+                marker,
+                |svc| read_keychain(svc, svc == service),
+                |bytes| replace_keychain_item(&service, bytes),
+            )?
+        };
         let mut snapshot = match bytes {
             Some(bytes) => serde_json::from_slice::<SessionSnapshot>(&bytes).map_err(|_| {
                 "Secure sign-in data in the app keychain item is invalid".to_owned()
@@ -282,6 +462,33 @@ impl SessionStore {
                 resetting: false,
             })),
         })
+    }
+
+    pub fn durable_handoff_bytes(&self) -> Result<Option<Vec<u8>>, String> {
+        if self.is_ephemeral() {
+            return Ok(None);
+        }
+        let mut durable = self
+            .inner
+            .lock()
+            .map_err(|_| "App sign-in session lock failed".to_owned())?
+            .snapshot
+            .clone();
+        remove_expired(&mut durable, now_millis());
+        durable.cookies.retain(|cookie| cookie.expires_at.is_some());
+        durable
+            .storage
+            .retain(|key, _| SECURE_STORAGE_KEYS.contains(&key.as_str()));
+        if durable.cookies.is_empty() && durable.storage.is_empty() {
+            return Ok(None);
+        }
+        durable.persistence = SessionPersistence::Keychain;
+        let bytes = serde_json::to_vec(&durable)
+            .map_err(|_| "Cannot serialize app sign-in data".to_owned())?;
+        if bytes.len() > MAX_HANDOFF_BYTES {
+            return Ok(None);
+        }
+        Ok(Some(bytes))
     }
 
     pub fn snapshot(&self) -> Result<SessionSnapshot, String> {
@@ -832,5 +1039,139 @@ mod tests {
             .initialization_script()
             .unwrap()
             .contains("\"persistence\":\"memory\""));
+    }
+
+    #[test]
+    fn keychain_read_rehomes_once_after_interactive_authorization_and_skips_when_already_owned() {
+        let valid = serde_json::to_vec(&SessionSnapshot {
+            revision: 2,
+            cookies: vec![cookie(Some(9_000))],
+            storage: BTreeMap::from([(SECURE_STORAGE_KEYS[0].into(), "synthetic-token".into())]),
+            persistence: SessionPersistence::Keychain,
+        })
+        .unwrap();
+
+        // Already owned by current cdhash: silent read succeeds, never prompts or re-homes.
+        let interactive_calls = Cell::new(0usize);
+        let rehome_calls = Cell::new(0usize);
+        let out = read_with_rehome(
+            "svc",
+            true,
+            |_| Ok(Some(valid.clone())),
+            |_| {
+                interactive_calls.set(interactive_calls.get() + 1);
+                Ok(None)
+            },
+            |_, _| {
+                rehome_calls.set(rehome_calls.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(out, Some(valid.clone()));
+        assert_eq!(interactive_calls.get(), 0);
+        assert_eq!(rehome_calls.get(), 0);
+
+        // Owned by older cdhash: silent read returns NeedsInteraction -> prompts once -> re-homes!
+        let rehomed = RefCell::new(None);
+        let out = read_with_rehome(
+            "svc",
+            true,
+            |_| Err(SilentReadError::NeedsInteraction),
+            |_| {
+                interactive_calls.set(interactive_calls.get() + 1);
+                Ok(Some(valid.clone()))
+            },
+            |svc, bytes| {
+                rehome_calls.set(rehome_calls.get() + 1);
+                *rehomed.borrow_mut() = Some((svc.to_owned(), bytes.to_vec()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(out, Some(valid.clone()));
+        assert_eq!(interactive_calls.get(), 1);
+        assert_eq!(rehome_calls.get(), 1);
+        assert_eq!(rehomed.borrow().as_ref().unwrap().0, "svc");
+
+        // Legacy service reads do not re-home the legacy item.
+        let legacy_rehome = Cell::new(0usize);
+        let _ = read_with_rehome(
+            "legacy",
+            false,
+            |_| Err(SilentReadError::NeedsInteraction),
+            |_| Ok(Some(valid.clone())),
+            |_, _| {
+                legacy_rehome.set(legacy_rehome.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(legacy_rehome.get(), 0);
+
+        // Corrupt bytes never trigger delete+rehome.
+        let corrupt_rehome = Cell::new(0usize);
+        let _ = read_with_rehome(
+            "svc",
+            true,
+            |_| Err(SilentReadError::NeedsInteraction),
+            |_| Ok(Some(b"not-json".to_vec())),
+            |_, _| {
+                corrupt_rehome.set(corrupt_rehome.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(corrupt_rehome.get(), 0);
+    }
+
+    #[test]
+    fn update_handoff_sanitizes_valid_payloads_and_rejects_empty_invalid_or_oversized_inputs() {
+        let now = 5_000i64;
+        let snapshot = SessionSnapshot {
+            revision: 4,
+            cookies: vec![
+                cookie(Some(now + 10_000)), // valid durable
+                cookie(Some(now - 10)),     // expired -> dropped
+                cookie(None),               // session-only -> dropped
+            ],
+            storage: BTreeMap::from([
+                (SECURE_STORAGE_KEYS[0].into(), "synthetic-token".into()),
+                ("disallowed_key".into(), "drop-me".into()),
+            ]),
+            persistence: SessionPersistence::Memory,
+        };
+        let encoded = serde_json::to_vec(&snapshot).unwrap();
+        let sanitized = read_handoff_from_reader(encoded.as_slice(), now).unwrap();
+        let decoded: SessionSnapshot = serde_json::from_slice(&sanitized).unwrap();
+        assert_eq!(decoded.cookies.len(), 1);
+        assert_eq!(decoded.cookies[0].expires_at, Some(now + 10_000));
+        assert_eq!(decoded.storage.len(), 1);
+        assert_eq!(
+            decoded.storage.get(SECURE_STORAGE_KEYS[0]).map(String::as_str),
+            Some("synthetic-token")
+        );
+        assert_eq!(decoded.persistence, SessionPersistence::Keychain);
+
+        // Rejects empty, malformed, disallowed cookies, or oversized payloads.
+        assert!(read_handoff_from_reader(&b""[..], now).is_none());
+        assert!(read_handoff_from_reader(&b"{bad"[..], now).is_none());
+        let empty = serde_json::to_vec(&SessionSnapshot::default()).unwrap();
+        assert!(read_handoff_from_reader(empty.as_slice(), now).is_none());
+        let bad_cookie = serde_json::to_vec(&SessionSnapshot {
+            cookies: vec![SessionCookie {
+                name: "bad;name".into(),
+                ..cookie(Some(now + 10_000))
+            }],
+            ..SessionSnapshot::default()
+        })
+        .unwrap();
+        assert!(read_handoff_from_reader(bad_cookie.as_slice(), now).is_none());
+        let huge = vec![b' '; MAX_HANDOFF_BYTES + 16];
+        assert!(read_handoff_from_reader(huge.as_slice(), now).is_none());
+
+        // Ephemeral store never produces durable handoff bytes.
+        let ephemeral = SessionStore::ephemeral();
+        assert!(ephemeral.durable_handoff_bytes().unwrap().is_none());
     }
 }

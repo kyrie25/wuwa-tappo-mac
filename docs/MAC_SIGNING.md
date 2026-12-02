@@ -2,11 +2,20 @@
 
 ## Purpose and behavior
 
-Starting with mac.7, tagged releases use a persistent project-owned self-signed code-signing certificate. Ad-hoc signing identifies an app by its changing code hash; the new designated requirement identifies it by the exact signing certificate and regional bundle ID. Later versions signed with the same certificate and ID can retain Keychain access. CN and Global remain different identities even though they share a certificate and app name.
+Starting with mac.7, tagged releases use a persistent project-owned self-signed code-signing certificate. The designated requirement identifies each regional app by the exact signing certificate and regional bundle ID, distinguishing CN and Global even though they share a certificate and app name.
 
 This is free macOS code signing, without Developer ID or notarization. It does not establish Gatekeeper trust or remove Open Anyway requirements. [Issue #3](https://github.com/kyrie25/wuwa-tappo-mac/issues/3) still tracks funded Developer ID signing and notarization. The regional Tauri updater keys independently authenticate update archives; they are unchanged.
 
-Moving from an ad-hoc build or the old bundle ID can require an initial Keychain authorization. Allow access to the legacy item to migrate remembered login. Where macOS offers **Always Allow**, that choice persists authorization. Locked Keychains, changed user access policies, certificate/ID changes and manual ad-hoc builds can still prompt or deny access. The app does not bypass these decisions, grant all applications access, install a trusted root or modify system trust settings.
+### Login Keychain partition IDs and update continuity
+
+On the real user `login.keychain-db`, macOS `securityd` enforces an integrity-protected `ACLAuthorizationPartitionID` entry in addition to the designated requirement. Because a self-signed certificate has no Apple-issued Team ID (`TeamIdentifier=not set`), `securityd` partitions items created by the app under `cdhash:<SHA1>` for that exact build. Standalone temporary keychains created by `SecKeychainCreate` do not add `ACLAuthorizationPartitionID`, which is why isolated fixture tests passed across differing CDHashes while real `login.keychain-db` updates still prompted (`errSecAuthFailed`, `-25293`) on every release.
+
+To avoid repeated Keychain prompts without weakening Keychain ACLs, installing a root certificate, or writing credentials to disk:
+
+- **In-app update handoff (`src-tauri/src/updater.rs` & `session.rs`):** After installing the Ed25519-verified update bundle, the running app verifies the replaced bundle's regional `CFBundleIdentifier` and (on tagged releases) its pinned `codesign` designated requirement (`src-tauri/codesign.pem`), then spawns the updated binary with `--update-session-handoff` and writes the already-in-memory durable session snapshot over an anonymous `stdin` pipe (never a file, argument, or environment variable). The updated binary reads the bounded pipe before initializing webviews, validates the snapshot, and replaces the Keychain item (`SecItemDelete` + `SecItemAdd`) so `login.keychain-db` binds `ACLAuthorizationPartitionID` to the new build's `cdhash` with zero prompts.
+- **One-time re-homing on interactive startup (`src-tauri/src/session.rs`):** When upgrading from an older release that predates handoff (such as `v1.0.6-mac.3`) or installing a DMG/ZIP manually, startup tries a silent Keychain read first. If `login.keychain-db` requires authorization (`-25293` / `-25308`), startup prompts once, validates the returned session, and immediately re-homes the item (`SecItemDelete` + `SecItemAdd`) under the current build's `cdhash`. Even clicking one-time **Allow** persists silent access for all subsequent launches of that version.
+
+Locked Keychains, changed user access policies, manual DMG/ZIP replacements and ad-hoc builds can still prompt or deny access. The app does not bypass these decisions, grant all applications access, install a trusted root or modify system trust settings.
 
 ## Implementation
 

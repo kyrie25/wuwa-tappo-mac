@@ -29,6 +29,7 @@ struct StartupState {
     loading: AtomicBool,
     error: Mutex<Option<String>>,
     mode: Mutex<Option<startup::SessionMode>>,
+    handoff: Mutex<Option<Vec<u8>>>,
 }
 
 fn startup_status(app: &tauri::AppHandle) -> Value {
@@ -83,12 +84,23 @@ fn begin_session(app: tauri::AppHandle, mode: startup::SessionMode) -> Result<()
         .app_data_dir()
         .map_err(|e| e.to_string())?
         .join(".identity-keychain-migrated");
+    let handoff = app
+        .state::<StartupState>()
+        .handoff
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
     tauri::async_runtime::spawn(async move {
         let session = if mode == startup::SessionMode::Memory {
             Ok(session::SessionStore::ephemeral())
         } else {
             tauri::async_runtime::spawn_blocking(move || {
-                session::SessionStore::open(identifier, legacy_identifier, &migration_marker)
+                session::SessionStore::open_with_handoff(
+                    identifier,
+                    legacy_identifier,
+                    &migration_marker,
+                    handoff,
+                )
             })
             .await
             .map_err(|error| error.to_string())
@@ -239,6 +251,7 @@ fn handle(invoke: Invoke) -> bool {
 }
 
 pub fn run() {
+    let startup_handoff = session::take_startup_handoff();
     let context = tauri::generate_context!();
     let region = match profile::Region::from_identifier(&context.config().identifier) {
         Ok(region) => region,
@@ -259,7 +272,10 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().pubkey(updater::public_key(region)).build())
         .manage(windows::WindowState::default())
-        .manage(StartupState::default())
+        .manage(StartupState {
+            handoff: Mutex::new(startup_handoff),
+            ..StartupState::default()
+        })
         .manage(input::InputMonitor::new())
         .manage(socket::SocketState::default())
         .manage(region)

@@ -2,34 +2,36 @@
 
 ## Implementation
 
-Tappo counts ordinary keyboard presses with CoreGraphics cumulative counters and preserves mouse interactions with mouse-only AppKit event monitors. Neither Input Monitoring nor Accessibility permission is requested or required. The old global keyboard event tap has been removed.
+Tappo tracks keyboard activity without requesting Input Monitoring or Accessibility permission, combining `IOHIDSystem` `kIOHIDIdleTimeKey` (`HIDIdleTime`), `CGEventSourceFlagsState`, live `IOHIDSystem` `HIDParameters` key-repeat intervals, and authoritative `CGEventSourceCounterForEventType` reconciliation, while preserving mouse interactions with mouse-only AppKit event monitors. The old global keyboard event tap remains removed.
 
 This is the default backend for both CN and Global. Existing permission grants can be removed in System Settings. If counting stops, use **Restart Input Counting** in the app menu. The legacy `request_input_access` command remains for frontend compatibility but only starts the counters.
 
 ### Keyboard path
 
-`src-tauri/src/input.rs` samples `CGEventSourceCounterForEventType(kCGEventSourceStateHIDSystemState, kCGEventKeyDown)` at a nominal 50 ms interval using Rust’s channel receive timeout. Mouse callbacks can wake the worker between polls. Each counted key produces one existing `global-clap-mouse` event. Despite its historical name, the official frontend consumer provides generic clap feedback and updates the ordinary local count through the existing storage, reporting and game-mode gates. No key identity is fabricated and no typed text is collected.
+`src-tauri/src/input.rs` runs a strict 8 ms Grand Central Dispatch timer (`DISPATCH_TIMER_STRICT` on a `QOS_CLASS_USER_INTERACTIVE` serial queue) while the worker holds an `NSProcessInfo` activity (`NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical`) so App Nap does not throttle background ticks while still permitting idle system and display sleep.
 
-While input monitoring is running, the worker holds an `NSProcessInfo` activity (`NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical`) and releases it on stop. These flags allow idle system and display sleep. In the installed v1.0.6-mac.2 app, a six-second Instruments System Trace measured 61 keyboard worker semaphore waits with a 114.8 ms median and a 125.0 ms maximum while the process was at scheduling priority 4. The wait requested at most 25 ms.
-
-Each observed counter delta is emitted in full during that poll. Several claps may share a rendered frame.
+- **Real-time ordinary key detection:** Each tick computes the latest HID event timestamp (`CLOCK_UPTIME_RAW - HIDIdleTime`) from `IOHIDSystem`. After a 16 ms settle window, candidates emit `global-clap-mouse` immediately rather than waiting for macOS 27.2.1's 500 ms quantized `CGEventSourceCounterForEventType` batches.
+- **Real-time modifier counting:** `CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState)` is sampled on the same 8 ms timer to count Left/Right Shift, Command, Option, Control, Caps Lock toggles, and physical Fn press edges immediately. Each modifier press consumes one matching `HIDIdleTime` candidate 1:1 so fast chords (`Shift + A`, `Cmd + C`) stay instant without double-counting.
+- **Held-key autorepeat suppression:** `HidIdleReader` reads live `HIDInitialKeyRepeat` and `HIDKeyRepeat` from `IOHIDSystem`'s public `HIDParameters` dictionary (refreshed every 2 seconds) and suppresses matching repeat cadences starting from repeat #1 (including before macOS's Press-and-Hold accent popup appears and during continuous repeats). An unconfirmed-streak backoff acts as a backup guard for non-standard repeat sources.
+- **Trackpad, mouse, scroll, media and gamepad filtering:** Optimistic `HIDIdleTime` emits are gated on `kCGEventFlagMaskNonCoalesced` (`0x100`), which clears to `0` on pointer movement and flips to `0x100` within 0–4 ms on keyboard presses (auto-disabling only if `KeyDown` ever advances while `0x100` has never been observed). AppKit non-keyboard monitors (mouse buttons, moves, drags, scroll, system-defined media keys, gesture/touch/pressure/tablet) and `gamepad.rs` stamp a lock-free ring buffer (`45 ms` match window). Ongoing trackpad activity is additionally suppressed by matching the 255 ms trackpad `HIDIdleTime` heartbeat while unconfirmed candidates are pending and by entering a 650 ms suppression window whenever `CGEventSourceCounterForEventType(HID, 29)` reports trackpad gestures without `KeyDown`.
+- **Authoritative reconciliation:** Every 50 ms, `CGEventSourceCounterForEventType(kCGEventSourceStateHIDSystemState, kCGEventKeyDown)` reconciles optimistic emits against the OS count (recovering any real keystrokes suppressed during concurrent mouse/trackpad movement or exact repeat-boundary coincidences without double-counting).
 
 A fresh baseline is taken at startup/recovery, so earlier input is not replayed. Differences use unsigned wrapping subtraction for 32-bit rollover. A sampling gap over two seconds or a delta over 4096 is discarded and rebaselined to avoid replaying activity after suspension or a counter reset. This deliberately drops input during long stalls/sleep.
 
 ### Mouse path
 
-`NSEvent` global and local monitors subscribe only to mouse movement, drags and button down/up. The global monitor receives events sent to other apps; the local monitor receives this app’s events and returns each event unchanged. Their delivery scopes do not overlap.
+`NSEvent` global and local monitors subscribe to mouse movement, drags and button down/up for pet routing, plus scroll, system-defined media, gesture, pressure, direct-touch and tablet masks strictly to stamp the non-keyboard timestamp filter. The global monitor receives events sent to other apps; the local monitor receives this app’s events and returns each event unchanged. Their delivery scopes do not overlap.
 
-Mouse locations and left/right/middle button states feed the existing pet hit testing and gesture routing. Main-window native events suppress duplicate trusted DOM mouse events. Auxiliary-window clicks remain owned by their original DOM handler, while a drag keeps the owner of its initial press. Mouse counters are **not** also polled or added to keyboard deltas. Scroll and extra side buttons do not count. Pointer coordinates are used in memory for pet interaction, not stored as click history.
+Mouse locations and left/right/middle button states feed the existing pet hit testing and gesture routing. Main-window native events suppress duplicate trusted DOM mouse events. Auxiliary-window clicks remain owned by their original DOM handler, while a drag keeps the owner of its initial press. Mouse counters are **not** also polled or added to keyboard deltas. Scroll, trackpad gestures and extra side buttons do not count. Pointer coordinates are used in memory for pet interaction, not stored as click history.
 
 Controller input and configurable global shortcuts retain their separate native implementations. Keyboard shortcuts can still register without a global keyboard event tap.
 
 ### Counting limits
 
-- An ordinary key down adds one count. Apple excludes held-key autorepeat from this API.
-- Modifier-only presses (Shift, Control, Option, Command, Caps Lock) and media keys are excluded. Aggregate flags-changed totals cannot reliably identify individual modifier presses.
+- Ordinary key-downs and modifier presses (`Shift`, `Control`, `Option`, `Command`, `Caps Lock`, `Fn`) each add one count. Held-key autorepeat and media keys are excluded.
+- Because `IOHIDSystem` `HIDIdleTime` is shared by keyboard and trackpad and macOS does not deliver background `NSEventTypeGesture` (type 29) events without Input Monitoring, the **first** trackpad touch immediately after typing (while `kCGEventFlagMaskNonCoalesced` is still `0x100`, ~100–150 ms before `MouseMoved`/`ScrollWheel` starts or when resting/pinching/swiping without moving the pointer) can still add 1 false clap before pointer movement or gesture reconciliation suppresses all subsequent trackpad activity.
 - Key names, key-up ordering and per-key animations are unavailable. Generic clap feedback is used for keyboard counts.
-- Counter availability under secure input, remote sessions and other macOS versions has not been comprehensively tested. Requirements remain macOS 13 or later; the permission-denied probes below ran on macOS 27.0.1.
+- Counter availability under secure input, remote sessions and other macOS versions has not been comprehensively tested. Requirements remain macOS 13 or later; the permission-denied probes ran on macOS 27.0.1 and 27.2.1.
 - Existing official account/reporting rules still apply; this change does not establish real-account or multiplayer acceptance.
 
 ## Public CoreGraphics API

@@ -1,6 +1,13 @@
 use crate::profile::Region;
 use serde::{Deserialize, Serialize};
-use std::{io::Read, sync::Mutex, time::Duration};
+use std::{
+    ffi::{OsStr, OsString},
+    io::{Read, Write},
+    path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{mpsc, Mutex},
+    time::Duration,
+};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
@@ -9,6 +16,8 @@ const REPOSITORY: &str = "https://github.com/kyrie25/wuwa-tappo-mac";
 const API: &str = "https://api.github.com/repos/kyrie25/wuwa-tappo-mac/releases?per_page=100";
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
+const PINNED_CODESIGN_CERT_SHA1: &str = "2cac677447fe1ecb3737ffdd2746f996e363f44b";
+const HANDOFF_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Version([u64; 4]);
@@ -473,6 +482,106 @@ pub fn download(app: &AppHandle, version: &str) -> Result<serde_json::Value, Str
     Ok(serde_json::Value::Null)
 }
 
+fn bundle_root_from_binary(binary: &Path) -> Option<PathBuf> {
+    let macos = binary.parent()?;
+    if macos.components().next_back() != Some(Component::Normal(OsStr::new("MacOS"))) {
+        return None;
+    }
+    let contents = macos.parent()?;
+    if contents.components().next_back() != Some(Component::Normal(OsStr::new("Contents"))) {
+        return None;
+    }
+    Some(contents.parent()?.to_path_buf())
+}
+
+fn read_plist_string(plist: &Path, key: &str) -> Result<String, String> {
+    let output = Command::new("/usr/libexec/PlistBuddy")
+        .arg("-c")
+        .arg(format!("Print :{key}"))
+        .arg(plist)
+        .output()
+        .map_err(|_| format!("Could not read {key} from updated app Info.plist"))?;
+    if !output.status.success() {
+        return Err(format!("Updated app Info.plist is missing {key}"));
+    }
+    let value = String::from_utf8(output.stdout)
+        .map_err(|_| format!("Invalid UTF-8 for {key} in updated app Info.plist"))?
+        .trim()
+        .to_owned();
+    if value.is_empty() {
+        return Err(format!("Empty {key} in updated app Info.plist"));
+    }
+    Ok(value)
+}
+
+fn verify_installed_bundle_for_handoff(
+    app_bundle: &Path,
+    expected_identifier: &str,
+    require_signed_cert: bool,
+) -> Result<PathBuf, String> {
+    let plist = app_bundle.join("Contents/Info.plist");
+    let identifier = read_plist_string(&plist, "CFBundleIdentifier")?;
+    if identifier != expected_identifier {
+        return Err("Updated app bundle identifier does not match this region".into());
+    }
+    let executable_name = read_plist_string(&plist, "CFBundleExecutable")?;
+    if executable_name.contains('/') || matches!(executable_name.as_str(), "." | "..") {
+        return Err("Updated app executable name is invalid".into());
+    }
+    let executable = app_bundle.join("Contents/MacOS").join(&executable_name);
+    if !executable.is_file() {
+        return Err("Updated app executable is missing".into());
+    }
+    if require_signed_cert {
+        let requirement = format!(
+            "=identifier \"{expected_identifier}\" and certificate leaf = H\"{PINNED_CODESIGN_CERT_SHA1}\""
+        );
+        let status = Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict", "-R", &requirement])
+            .arg(app_bundle)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|_| "Could not run codesign verification on updated app".to_owned())?;
+        if !status.success() {
+            return Err("Updated app did not satisfy the pinned signing requirement".into());
+        }
+    }
+    Ok(executable)
+}
+
+fn spawn_with_session_handoff(
+    executable: &Path,
+    forwarded_args: &[OsString],
+    handoff_bytes: &[u8],
+) -> Result<(), String> {
+    let mut child = Command::new(executable)
+        .args(forwarded_args)
+        .arg(crate::session::UPDATE_HANDOFF_ARG)
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Could not launch updated app: {e}"))?;
+    let Some(mut stdin) = child.stdin.take() else {
+        return Err("Could not open update session handoff pipe".into());
+    };
+    let payload = handoff_bytes.to_vec();
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let result = stdin
+            .write_all(&payload)
+            .and_then(|()| stdin.flush())
+            .map_err(|e| e.to_string());
+        drop(stdin);
+        let _ = tx.send(result);
+    });
+    match rx.recv_timeout(HANDOFF_WRITE_TIMEOUT) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(format!("Could not write update session handoff: {error}")),
+        Err(_) => Err("Timed out delivering update session handoff".into()),
+    }
+}
+
 pub fn install(app: &AppHandle, version: &str) -> Result<serde_json::Value, String> {
     let state = app.state::<UpdaterState>();
     let _latest = state
@@ -486,7 +595,38 @@ pub fn install(app: &AppHandle, version: &str) -> Result<serde_json::Value, Stri
         .take()
         .filter(|p| p.version == version)
         .ok_or("Download and verify this update before installing")?;
+    // Capture bundle path and live durable session before install swaps the app bundle.
+    let current_binary = tauri::process::current_binary(&app.env()).ok();
+    let handoff_bytes = app
+        .try_state::<crate::session::SessionStore>()
+        .and_then(|store| store.durable_handoff_bytes().ok().flatten());
     prepared.update.install(&prepared.bytes).map_err(|e| format!("Could not install the update: {e}. The app will remain open; you can retry or use the manual download."))?;
+    if let (Some(binary), Some(bytes)) = (current_binary.as_deref(), handoff_bytes.as_deref()) {
+        if let Some(bundle) = bundle_root_from_binary(binary) {
+            let require_signed = option_env!("WUWA_FORK_VERSION").is_some();
+            match verify_installed_bundle_for_handoff(
+                &bundle,
+                &app.config().identifier,
+                require_signed,
+            ) {
+                Ok(new_executable) => {
+                    let forwarded_args: Vec<OsString> = app
+                        .env()
+                        .args_os
+                        .iter()
+                        .skip(1)
+                        .filter(|arg| arg.as_os_str() != OsStr::new(crate::session::UPDATE_HANDOFF_ARG))
+                        .cloned()
+                        .collect();
+                    match spawn_with_session_handoff(&new_executable, &forwarded_args, bytes) {
+                        Ok(()) => std::process::exit(0),
+                        Err(error) => eprintln!("Update session handoff skipped: {error}"),
+                    }
+                }
+                Err(error) => eprintln!("Update session handoff verification failed: {error}"),
+            }
+        }
+    }
     app.restart();
 }
 
@@ -768,5 +908,105 @@ mod tests {
             0o755
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pinned_codesign_fingerprint_matches_committed_certificate() {
+        let cert_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("codesign.pem");
+        let output = Command::new("/usr/bin/openssl")
+            .args(["x509", "-in"])
+            .arg(&cert_path)
+            .args(["-noout", "-fingerprint", "-sha1"])
+            .output()
+            .expect("openssl should read src-tauri/codesign.pem");
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        let actual: String = text
+            .split_once('=')
+            .unwrap()
+            .1
+            .trim()
+            .replace(':', "")
+            .to_ascii_lowercase();
+        assert_eq!(actual, PINNED_CODESIGN_CERT_SHA1);
+    }
+
+    #[test]
+    fn handoff_verification_checks_bundle_identity_and_delivers_payload_over_stdin_pipe() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "wuwa-handoff-verify-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bundle = root.join("Wuwa Tappo.app");
+        let macos = bundle.join("Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        let plist = bundle.join("Contents/Info.plist");
+        std::fs::write(
+            &plist,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>io.github.kyrie25.wuwatappo.global.mac</string>
+<key>CFBundleExecutable</key><string>receiver</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+        let out_file = root.join("received.txt");
+        let exe = macos.join("receiver");
+        std::fs::write(
+            &exe,
+            format!(
+                "#!/bin/sh\nprintf '%s|' \"$*\" > \"{}\"\ncat >> \"{}\"\n",
+                out_file.display(),
+                out_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(bundle_root_from_binary(&exe).as_deref(), Some(bundle.as_path()));
+        // Wrong region identifier is rejected.
+        assert!(verify_installed_bundle_for_handoff(
+            &bundle,
+            "io.github.kyrie25.wuwatappo.cn.mac",
+            false
+        )
+        .is_err());
+        // Unsigned script fails strict certificate verification when required.
+        assert!(verify_installed_bundle_for_handoff(
+            &bundle,
+            "io.github.kyrie25.wuwatappo.global.mac",
+            true
+        )
+        .is_err());
+        // Matching bundle succeeds in non-release check and receives stdin pipe bytes.
+        let verified = verify_installed_bundle_for_handoff(
+            &bundle,
+            "io.github.kyrie25.wuwatappo.global.mac",
+            false,
+        )
+        .unwrap();
+        assert_eq!(verified, exe);
+        spawn_with_session_handoff(&verified, &[], b"synthetic-handoff-bytes").unwrap();
+        // Wait briefly for the shell child to finish flushing received.txt.
+        for _ in 0..50 {
+            if let Ok(content) = std::fs::read_to_string(&out_file) {
+                if content.ends_with("synthetic-handoff-bytes") {
+                    assert_eq!(
+                        content,
+                        format!("{}|synthetic-handoff-bytes", crate::session::UPDATE_HANDOFF_ARG)
+                    );
+                    std::fs::remove_dir_all(root).unwrap();
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("handoff child did not receive expected stdin payload");
     }
 }

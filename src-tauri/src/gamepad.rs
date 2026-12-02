@@ -14,7 +14,7 @@ use std::{
         Arc,
     },
 };
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 // Controller discovery and observer ownership stay on the application's main
 // thread. Input callbacks only capture thread-safe event and cancellation state.
@@ -115,6 +115,9 @@ fn attach(controller: Retained<GCController>, app: &AppHandle) -> Option<Control
         let app = app.clone();
         let handler = RcBlock::new(
             move |_: NonNull<GCControllerButtonInput>, _: f32, down: objc2::runtime::Bool| {
+                if let Some(monitor) = app.try_state::<crate::input::InputMonitor>() {
+                    monitor.note_non_keyboard_input();
+                }
                 if pressed.update(down.as_bool()) && active.load(Ordering::Acquire) {
                     // The official 1.0.2 consumer owns the game-mode/reporting
                     // gates. Keep this separate from keyboard and mouse streams.
