@@ -102,9 +102,16 @@ const bytes = await readFile(binary);
 for (const asset of ["/index.html", `/${entry}`, "/app-icon.png"]) {
   if (!bytes.includes(Buffer.from(asset))) throw new Error(`App is missing required embedded resource: ${asset}`);
 }
-const contents = await readdir(path.dirname(path.dirname(binary)));
+const contentsDir = path.dirname(path.dirname(binary));
+const contents = await readdir(contentsDir);
+const resourcesDir = path.join(contentsDir, "Resources");
 for (const name of ["LICENSE", "THIRD_PARTY_NOTICES.md"]) {
-  if (!(await readFile(path.join(path.dirname(path.dirname(binary)), "Resources", name))).length) throw new Error(`Distribution notice is missing: ${name}`);
+  if (!(await readFile(path.join(resourcesDir, name))).length) throw new Error(`Distribution notice is missing: ${name}`);
+}
+const bundledFonts = (await readdir(path.join(resourcesDir, "fonts")).catch(() => [])).filter(name => name.endsWith(".woff2"));
+if (bundledFonts.length !== 12) throw new Error(`App must bundle 12 .woff2 fonts in Resources/fonts, found ${bundledFonts.length}.`);
+for (const font of bundledFonts) {
+  if (bytes.includes(Buffer.from(`/assets/${font}`))) throw new Error(`App must not embed .woff2 font inside the binary: ${font}`);
 }
 for (const name of ["Library", "Logs", "Caches", "Application Support"]) {
   if (contents.includes(name)) throw new Error(`App must not contain user data directory: ${name}`);

@@ -444,6 +444,44 @@ export function patchMacCountdownBubble(source) {
   return source.slice(0, defsArray.start) + `[${updatedMask}]` + source.slice(defsArray.end);
 }
 
+export const MAC_LOCAL_FONTS = Object.freeze({
+  '975MaruSC': '975MaruSC-Medium',
+  '975MaruSC-Bold': '975MaruSC-Bold',
+  'SourceHanSansCN-Medium': 'SourceHanSansCN-Medium',
+  'SourceHanSansCN-Bold': 'SourceHanSansCN-Bold',
+  'GenSenRounded-M': 'GenSenRoundedTW-M',
+  'GenSenRounded-B': 'GenSenRoundedTW-B',
+  'GenSenRoundedJP-M': 'GenSenRounded2JP-M',
+  'GenSenRoundedJP-B': 'GenSenRounded2JP-B',
+  'Prompt-Medium': 'Prompt-Medium',
+  'Prompt-Bold': 'Prompt-Bold',
+  'NanumGothic-Bold': 'NanumGothicBold',
+  'NanumGothic-ExtraBold': 'NanumGothicExtraBold',
+});
+
+export function patchMacFontFaces(source) {
+  const seen = new Set();
+  const patched = source.replace(/@font-face\{([^}]+)\}/g, (_, body) => {
+    const familyMatch = body.match(/font-family:\s*(?:"([^"]+)"|'([^']+)'|([^;]+))/);
+    const family = (familyMatch?.[1] ?? familyMatch?.[2] ?? familyMatch?.[3] ?? '').trim();
+    if (!Object.hasOwn(MAC_LOCAL_FONTS, family) || seen.has(family)) {
+      throw new Error(`Unexpected or duplicate @font-face family "${family}"; reconcile macOS CoreText font registration before building.`);
+    }
+    const srcPattern = /src:url\(\.\/[^)]+\.woff2\)\s*format\(["']woff2["']\)/;
+    if (!srcPattern.test(body)) {
+      throw new Error(`Original @font-face source for "${family}" changed; reconcile macOS CoreText font registration before building.`);
+    }
+    seen.add(family);
+    const postScriptName = MAC_LOCAL_FONTS[family];
+    return `@font-face{${body.replace(srcPattern, `src:local(${JSON.stringify(postScriptName)})`)}}`;
+  });
+  const expected = Object.keys(MAC_LOCAL_FONTS).length;
+  if (seen.size !== expected || patched.includes('.woff2')) {
+    throw new Error(`Expected ${expected} bundled @font-face rules with zero remaining .woff2 URLs, found ${seen.size}; reconcile macOS CoreText font registration before building.`);
+  }
+  return patched;
+}
+
 export function patchMacCountdownCss(source) {
   const progressRule = '.reward-countdown .reward-countdown__progress{position:absolute;inset:0;filter:drop-shadow(0 0 1px #fed291) drop-shadow(0 0 1px rgba(254,210,145,.85))}';
   const barRule = '.reward-countdown .reward-countdown__bar{stroke-dasharray:calc(var(--progress) * 100) 100;transition:stroke-dasharray .9s linear}';

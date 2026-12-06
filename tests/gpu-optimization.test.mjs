@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { inflateSync } from 'node:zlib';
 import path from 'node:path';
 import test from 'node:test';
@@ -7,10 +7,12 @@ import vm from 'node:vm';
 import { parse } from 'acorn';
 import { profile, root, findSource } from './frontend-context.mjs';
 import {
+  MAC_LOCAL_FONTS,
   bakeDarkOutlineMaskPng,
   patchMacCountdownBubble,
   patchMacCountdownCss,
   patchMacEmotionMenuLoop,
+  patchMacFontFaces,
 } from '../scripts/patch-frontend.mjs';
 
 function decodePngRgba(dataUrl) {
@@ -83,6 +85,39 @@ test('countdown CSS removes drop-shadow filter and continuous stroke-dasharray t
   assert.equal(preparedCss.includes('filter:drop-shadow(0 0 1px #fed291)'), false);
   assert.equal(preparedCss.includes('transition:stroke-dasharray .9s linear'), false);
   assert.throws(() => patchMacCountdownCss('body{}'), /countdown bubble CSS changed/);
+});
+
+test('bundled @font-face rules switch to CoreText local() names and stage .woff2 fonts out of frontend assets', async () => {
+  const sourceCss = await readFile(path.join(root, profile.frontendDir, 'assets', 'index-DgN7tvXV.css'), 'utf8');
+  const preparedCss = await readFile(path.join(root, profile.preparedDir, 'assets', 'index-DgN7tvXV.css'), 'utf8');
+  assert.equal((sourceCss.match(/@font-face\{[^}]+\}/g) ?? []).length, 12);
+  assert.equal(preparedCss.includes('.woff2'), false);
+  const rules = preparedCss.match(/@font-face\{[^}]+\}/g) ?? [];
+  assert.equal(rules.length, Object.keys(MAC_LOCAL_FONTS).length);
+  for (const [family, postScriptName] of Object.entries(MAC_LOCAL_FONTS)) {
+    const match = rules.find(rule => rule.includes(`font-family:${family};`) || rule.includes(`font-family:"${family}";`));
+    assert.ok(match, `Missing patched @font-face rule for ${family}`);
+    assert.ok(match.includes(`src:local("${postScriptName}")`), `Expected local("${postScriptName}") in ${match}`);
+  }
+  // Preserve Kuro's vertical metric overrides on GenSenRounded and Prompt families.
+  for (const family of ['GenSenRounded-M', 'GenSenRounded-B', 'GenSenRoundedJP-M', 'GenSenRoundedJP-B', 'Prompt-Medium', 'Prompt-Bold']) {
+    const match = rules.find(rule => rule.includes(`font-family:${family};`));
+    assert.ok(match?.includes('ascent-override:98.8%;descent-override:19.6%;line-gap-override:0%'));
+  }
+  const preparedAssets = await readdir(path.join(root, profile.preparedDir, 'assets'));
+  assert.deepEqual(preparedAssets.filter(name => name.endsWith('.woff2')), []);
+  const stagedFonts = (await readdir(path.join(root, 'build/fonts'))).filter(name => name.endsWith('.woff2')).sort();
+  assert.equal(stagedFonts.length, 12);
+
+  assert.throws(() => patchMacFontFaces('body{}'), /Expected 12 bundled @font-face rules/);
+  assert.throws(
+    () => patchMacFontFaces('@font-face{font-family:UnknownFont;src:url(./x.woff2) format("woff2")}'),
+    /Unexpected or duplicate @font-face family/,
+  );
+  assert.throws(
+    () => patchMacFontFaces('@font-face{font-family:GenSenRounded-B;src:url(./x.ttf) format("truetype")}'),
+    /Original @font-face source for "GenSenRounded-B" changed/,
+  );
 });
 
 test('EmotionMenu animation loop stays idle on mount, wakes on interaction, and stops once settled', async () => {

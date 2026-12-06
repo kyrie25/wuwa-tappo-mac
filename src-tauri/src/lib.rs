@@ -1,4 +1,5 @@
 mod auth;
+mod fonts;
 mod gamepad;
 mod geometry;
 mod identity;
@@ -91,6 +92,12 @@ fn begin_session(app: tauri::AppHandle, mode: startup::SessionMode) -> Result<()
         .ok()
         .and_then(|mut slot| slot.take());
     tauri::async_runtime::spawn(async move {
+        let font_app = app.clone();
+        let font_setup = tauri::async_runtime::spawn_blocking(move || {
+            if let Err(error) = fonts::setup(&font_app) {
+                eprintln!("Bundled font registration failed: {error}");
+            }
+        });
         let session = if mode == startup::SessionMode::Memory {
             Ok(session::SessionStore::ephemeral())
         } else {
@@ -106,6 +113,7 @@ fn begin_session(app: tauri::AppHandle, mode: startup::SessionMode) -> Result<()
             .map_err(|error| error.to_string())
             .and_then(|session| session)
         };
+        let _ = font_setup.await;
         let handle = app.clone();
         let scheduling = app.run_on_main_thread(move || {
             let result = (|| -> Result<(), String> {
@@ -367,6 +375,7 @@ pub fn run() {
             if let Err(error) = app.state::<input::InputMonitor>().stop() {
                 eprintln!("Input shutdown failed: {error}");
             }
+            fonts::shutdown(app);
         }
     });
 }

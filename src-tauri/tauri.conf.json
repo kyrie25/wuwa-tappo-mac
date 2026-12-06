@@ -24,6 +24,7 @@
     "resources": {
       "../LICENSE": "LICENSE",
       "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
+      "../build/fonts/*.woff2": "fonts/",
       "../node_modules/markdown-it/LICENSE": "licenses/markdown-it-LICENSE",
       "../node_modules/argparse/LICENSE": "licenses/argparse-LICENSE",
       "../node_modules/entities/LICENSE": "licenses/entities-LICENSE",
