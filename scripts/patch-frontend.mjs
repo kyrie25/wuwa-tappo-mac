@@ -236,4 +236,312 @@ export function patchMacChestClock(source) {
   return source;
 }
 
+const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let k = 0; k < 8; k += 1) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buffer) {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buffer.length; i += 1) crc = CRC32_TABLE[(crc ^ buffer[i]) & 0xff] ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const typeBytes = Buffer.from(type, 'ascii');
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(data.length, 0);
+  const crcBuffer = Buffer.alloc(4);
+  crcBuffer.writeUInt32BE(crc32(Buffer.concat([typeBytes, data])), 0);
+  return Buffer.concat([length, typeBytes, data, crcBuffer]);
+}
+
+function paethPredictor(a, b, c) {
+  const p = a + b - c;
+  const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+  return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+}
+
+export function bakeDarkOutlineMaskPng(pngDataUrl, matrixValues) {
+  const prefix = 'data:image/png;base64,';
+  if (typeof pngDataUrl !== 'string' || !pngDataUrl.startsWith(prefix)) {
+    throw new Error('Expected base64 PNG data URL for countdown outline mask.');
+  }
+  if (!Array.isArray(matrixValues) || matrixValues.length !== 20 || !matrixValues.every(Number.isFinite)) {
+    throw new Error('Expected 20 numeric feColorMatrix values for countdown outline mask.');
+  }
+  const raw = Buffer.from(pngDataUrl.slice(prefix.length), 'base64');
+  if (raw.length < 33 || !raw.subarray(0, 8).equals(PNG_SIGNATURE)) {
+    throw new Error('Invalid PNG signature in countdown bubble asset.');
+  }
+  let width = 0, height = 0, bitDepth = 0, colorType = -1, interlace = 0;
+  const idat = [];
+  let offset = 8;
+  while (offset + 12 <= raw.length) {
+    const length = raw.readUInt32BE(offset);
+    const type = raw.subarray(offset + 4, offset + 8).toString('ascii');
+    const body = raw.subarray(offset + 8, offset + 8 + length);
+    offset += 12 + length;
+    if (type === 'IHDR') {
+      width = body.readUInt32BE(0);
+      height = body.readUInt32BE(4);
+      bitDepth = body[8];
+      colorType = body[9];
+      interlace = body[12];
+    } else if (type === 'IDAT') {
+      idat.push(body);
+    } else if (type === 'IEND') {
+      break;
+    }
+  }
+  if (!width || !height || bitDepth !== 8 || colorType !== 6 || interlace !== 0 || idat.length === 0) {
+    throw new Error('Unsupported PNG format for countdown bubble mask.');
+  }
+  const inflated = inflateSync(Buffer.concat(idat));
+  const stride = width * 4;
+  if (inflated.length !== height * (stride + 1)) {
+    throw new Error('Unexpected inflated PNG buffer size for countdown bubble mask.');
+  }
+  const rgba = new Uint8Array(height * stride);
+  for (let y = 0; y < height; y += 1) {
+    const filter = inflated[y * (stride + 1)];
+    const srcRow = y * (stride + 1) + 1;
+    const dstRow = y * stride;
+    for (let x = 0; x < stride; x += 1) {
+      const value = inflated[srcRow + x];
+      const left = x >= 4 ? rgba[dstRow + x - 4] : 0;
+      const up = y > 0 ? rgba[dstRow - stride + x] : 0;
+      const upLeft = x >= 4 && y > 0 ? rgba[dstRow - stride + x - 4] : 0;
+      let recon;
+      if (filter === 0) recon = value;
+      else if (filter === 1) recon = (value + left) & 0xff;
+      else if (filter === 2) recon = (value + up) & 0xff;
+      else if (filter === 3) recon = (value + ((left + up) >> 1)) & 0xff;
+      else if (filter === 4) recon = (value + paethPredictor(left, up, upLeft)) & 0xff;
+      else throw new Error(`Unsupported PNG scanline filter ${filter}.`);
+      rgba[dstRow + x] = recon;
+    }
+  }
+  const [mR, mG, mB, mA, mO] = matrixValues.slice(15, 20);
+  const outScanlines = Buffer.alloc(height * (stride + 1));
+  for (let y = 0; y < height; y += 1) {
+    outScanlines[y * (stride + 1)] = 0;
+    const srcRow = y * stride;
+    const dstRow = y * (stride + 1) + 1;
+    for (let x = 0; x < width; x += 1) {
+      const i = srcRow + x * 4;
+      const o = dstRow + x * 4;
+      const a = rgba[i + 3] / 255;
+      if (a <= 0) continue;
+      const r = rgba[i] / 255, g = rgba[i + 1] / 255, b = rgba[i + 2] / 255;
+      const matrixAlpha = Math.max(0, Math.min(1, mR * r + mG * g + mB * b + mA * a + mO));
+      const finalAlpha = Math.round(matrixAlpha * a * 255);
+      if (finalAlpha > 0) {
+        outScanlines[o] = 255;
+        outScanlines[o + 1] = 255;
+        outScanlines[o + 2] = 255;
+        outScanlines[o + 3] = finalAlpha;
+      }
+    }
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  const encoded = Buffer.concat([
+    PNG_SIGNATURE,
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', deflateSync(outScanlines, { level: 9 })),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+  return prefix + encoded.toString('base64');
+}
+
+export function patchMacCountdownBubble(source) {
+  const fail = () => { throw new Error('Original countdown bubble SVG filter changed; reconcile macOS GPU mask optimization before building.'); };
+  const tree = parse(source, { sourceType: 'module', ecmaVersion: 'latest' });
+  const text = node => source.slice(node.start, node.end);
+  function visit(node, callback) {
+    if (!node || typeof node !== 'object') return;
+    callback(node);
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) value.forEach(child => visit(child, callback));
+      else if (value && typeof value === 'object') visit(value, callback);
+    }
+  }
+  const components = [];
+  visit(tree, node => {
+    if (node.type === 'ObjectExpression' && node.properties.some(prop => prop.key?.name === '__name' && prop.value?.type === 'Literal' && prop.value.value === 'RewardCountdownBubble')) {
+      components.push(node);
+    }
+  });
+  if (components.length !== 1) fail();
+  const component = components[0];
+  const defsCalls = [];
+  visit(component, node => {
+    if (node.type === 'CallExpression' && node.arguments.length >= 3
+      && node.arguments[0]?.type === 'Literal' && node.arguments[0].value === 'defs'
+      && node.arguments[2]?.type === 'ArrayExpression' && node.arguments[2].elements.length === 2) {
+      defsCalls.push(node);
+    }
+  });
+  if (defsCalls.length !== 1) fail();
+  const [filterNode, maskNode] = defsCalls[0].arguments[2].elements;
+  if (!filterNode || !maskNode || !text(filterNode).includes('"filter"') || !text(filterNode).includes('"feColorMatrix"')
+    || !text(filterNode).includes('"feComposite"') || !text(maskNode).includes('"mask"')) fail();
+  const matrixCalls = [];
+  visit(filterNode, node => {
+    if (node.type === 'CallExpression' && node.arguments[0]?.type === 'Literal' && node.arguments[0].value === 'feColorMatrix'
+      && node.arguments[1]?.type === 'ObjectExpression') matrixCalls.push(node);
+  });
+  if (matrixCalls.length !== 1) fail();
+  const valuesProp = matrixCalls[0].arguments[1].properties.find(prop => prop.key?.name === 'values');
+  const rawMatrix = valuesProp?.value?.type === 'TemplateLiteral' && valuesProp.value.quasis.length === 1
+    ? valuesProp.value.quasis[0].value.cooked
+    : valuesProp?.value?.type === 'Literal' ? valuesProp.value.value : null;
+  if (typeof rawMatrix !== 'string') fail();
+  const matrixValues = rawMatrix.trim().split(/\s+/).map(Number);
+  if (matrixValues.length !== 20 || !matrixValues.every(Number.isFinite)) fail();
+  const maskImages = [];
+  visit(maskNode, node => {
+    if (node.type === 'CallExpression' && node.arguments[0]?.type === 'Literal' && node.arguments[0].value === 'image'
+      && node.arguments[1]?.type === 'ObjectExpression') maskImages.push(node);
+  });
+  if (maskImages.length !== 1) fail();
+  const maskImage = maskImages[0];
+  const hrefProp = maskImage.arguments[1].properties.find(prop => prop.key?.name === 'href');
+  const filterProp = maskImage.arguments[1].properties.find(prop => prop.key?.name === 'filter');
+  if (!hrefProp || !filterProp) fail();
+  const imgVar = hrefProp.value.type === 'CallExpression' && hrefProp.value.arguments.length === 1 && hrefProp.value.arguments[0].type === 'Identifier'
+    ? hrefProp.value.arguments[0].name
+    : hrefProp.value.type === 'Identifier' ? hrefProp.value.name : null;
+  if (!imgVar) fail();
+  const imgLiterals = [];
+  visit(tree, node => {
+    if (node.type === 'VariableDeclarator' && node.id?.type === 'Identifier' && node.id.name === imgVar
+      && node.init?.type === 'Literal' && typeof node.init.value === 'string' && node.init.value.startsWith('data:image/png;base64,')) {
+      imgLiterals.push(node.init.value);
+    }
+  });
+  if (imgLiterals.length !== 1) fail();
+  const bakedMaskUrl = bakeDarkOutlineMaskPng(imgLiterals[0], matrixValues);
+  const keptProps = maskImage.arguments[1].properties
+    .filter(prop => prop !== hrefProp && prop !== filterProp)
+    .map(prop => text(prop));
+  keptProps.push(`href:${JSON.stringify(bakedMaskUrl)}`);
+  const staticMaskImage = `${text(maskImage.callee)}("image",{${keptProps.join(',')}})`;
+  const updatedMask = text(maskNode).slice(0, maskImage.start - maskNode.start)
+    + staticMaskImage
+    + text(maskNode).slice(maskImage.end - maskNode.start);
+  const defsArray = defsCalls[0].arguments[2];
+  return source.slice(0, defsArray.start) + `[${updatedMask}]` + source.slice(defsArray.end);
+}
+
+export function patchMacCountdownCss(source) {
+  const progressRule = '.reward-countdown .reward-countdown__progress{position:absolute;inset:0;filter:drop-shadow(0 0 1px #fed291) drop-shadow(0 0 1px rgba(254,210,145,.85))}';
+  const barRule = '.reward-countdown .reward-countdown__bar{stroke-dasharray:calc(var(--progress) * 100) 100;transition:stroke-dasharray .9s linear}';
+  if (source.split(progressRule).length !== 2 || source.split(barRule).length !== 2) {
+    throw new Error('Original countdown bubble CSS changed; reconcile macOS GPU countdown styles before building.');
+  }
+  return source
+    .replace(progressRule, '.reward-countdown .reward-countdown__progress{position:absolute;inset:0}')
+    .replace(barRule, '.reward-countdown .reward-countdown__bar{stroke-dasharray:calc(var(--progress) * 100) 100}');
+}
+
+export function patchMacEmotionMenuLoop(source) {
+  const fail = () => { throw new Error('Original EmotionMenu animation loop changed; reconcile idle rAF gating before building.'); };
+  const tree = parse(source, { sourceType: 'module', ecmaVersion: 'latest' });
+  const text = node => source.slice(node.start, node.end);
+  function visit(node, callback) {
+    if (!node || typeof node !== 'object') return;
+    callback(node);
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) value.forEach(child => visit(child, callback));
+      else if (value && typeof value === 'object') visit(value, callback);
+    }
+  }
+  const components = [];
+  visit(tree, node => {
+    if (node.type === 'ObjectExpression' && node.properties.some(prop => prop.key?.name === '__name' && prop.value?.type === 'Literal' && prop.value.value === 'EmotionMenu')) {
+      components.push(node);
+    }
+  });
+  if (components.length !== 1) fail();
+  const setupProp = components[0].properties.find(prop => prop.key?.name === 'setup');
+  if (!setupProp?.value?.body?.body) fail();
+  const body = setupProp.value.body.body;
+  const fns = body.filter(node => node.type === 'FunctionDeclaration');
+  const oneFn = pred => {
+    const matches = fns.filter(pred);
+    if (matches.length !== 1) fail();
+    return matches[0];
+  };
+  const stepFn = oneFn(fn => text(fn).includes('requestAnimationFrame(') && fn.body.body.some(st => st.type === 'ForOfStatement'));
+  const pressFn = oneFn(fn => text(fn).includes('.held=!0') && text(fn).includes('.targetX=.86'));
+  const releaseFn = oneFn(fn => text(fn).includes('.held=!1') && text(fn).includes('.releaseTimer=setTimeout'));
+  const stepParam = stepFn.params[0]?.name;
+  const stepName = stepFn.id?.name;
+  const loopStmt = stepFn.body.body.find(st => st.type === 'ForOfStatement');
+  const mapVar = loopStmt?.right?.type === 'Identifier' ? loopStmt.right.name : null;
+  const stepSrc = text(stepFn);
+  const dtMatch = stepSrc.match(/const ([$\w]+)=Math\.min\(\(([$\w]+)-([$\w]+)\)\/1e3,\.028\);\3=\2;/);
+  const rafMatch = stepSrc.match(/([$\w]+)=requestAnimationFrame\(([$\w]+)\)/);
+  const applyMatch = text(loopStmt).match(/,([$\w]+)\(([$\w]+),([$\w]+)\);?$/);
+  if (!stepParam || !stepName || !mapVar || !dtMatch || !rafMatch || rafMatch[2] !== stepName || !applyMatch) fail();
+  const [, dtVar, , timeVar] = dtMatch;
+  const rafVar = rafMatch[1];
+  const [, applyFn, keyVar, springVar] = applyMatch;
+  const mountCalls = [];
+  visit(setupProp.value.body, node => {
+    if (node.type === 'CallExpression' && node.arguments.length === 1 && node.arguments[0].type === 'ArrowFunctionExpression'
+      && text(node.arguments[0]).includes(`${rafVar}=requestAnimationFrame(${stepName})`)
+      && text(node.arguments[0]).includes('window.addEventListener("resize"')) {
+      mountCalls.push(node.arguments[0]);
+    }
+  });
+  if (mountCalls.length !== 1) fail();
+  const mountFn = mountCalls[0];
+  const mountAnchor = `${timeVar}=performance.now(),${rafVar}=requestAnimationFrame(${stepName}),`;
+  if (text(mountFn).split(mountAnchor).length !== 2) fail();
+  const pressSrc = text(pressFn);
+  if (!pressSrc.endsWith('}')) fail();
+  const newPressSrc = pressSrc.slice(0, -1) + ',__wuwatappoWakeSprings()}';
+  const releaseSrc = text(releaseFn);
+  const timerAnchor = '.returnTimer=0},115),';
+  const heldResetAnchor = '.targetR=0;return}';
+  if (releaseSrc.split(timerAnchor).length !== 2 || releaseSrc.split(heldResetAnchor).length !== 2) fail();
+  const newReleaseSrc = releaseSrc
+    .replace(heldResetAnchor, '.targetR=0,__wuwatappoWakeSprings();return}')
+    .replace(timerAnchor, '.returnTimer=0,__wuwatappoWakeSprings()},115),__wuwatappoWakeSprings(),')
+    .replace(/\}$/, ',__wuwatappoWakeSprings()}');
+  const springStepMatch = text(loopStmt).match(/^for\(const\[[$\w]+,[$\w]+\]of [$\w]+\)(.*),[$\w]+\([$\w]+,[$\w]+\);?$/);
+  if (!springStepMatch) fail();
+  const springUpdates = springStepMatch[1];
+  const newStepSrc = `function __wuwatappoWakeSprings(){if(!${rafVar}){${timeVar}=performance.now();${rafVar}=requestAnimationFrame(${stepName})}}`
+    + `function ${stepName}(${stepParam}){const ${dtVar}=Math.min((${stepParam}-${timeVar})/1e3,.028);${timeVar}=${stepParam};let __active=!1;`
+    + `for(const[${keyVar},${springVar}]of ${mapVar}){${springUpdates};`
+    + `if(${springVar}.held||${springVar}.releaseTimer||${springVar}.returnTimer||Math.abs(${springVar}.x-${springVar}.targetX)>5e-4||Math.abs(${springVar}.y-${springVar}.targetY)>5e-4||Math.abs(${springVar}.r-${springVar}.targetR)>5e-4||Math.abs(${springVar}.vx)>5e-3||Math.abs(${springVar}.vy)>5e-3||Math.abs(${springVar}.vr)>5e-3){__active=!0}`
+    + `else{${springVar}.x=${springVar}.targetX;${springVar}.y=${springVar}.targetY;${springVar}.r=${springVar}.targetR;${springVar}.vx=0;${springVar}.vy=0;${springVar}.vr=0}`
+    + `${applyFn}(${keyVar},${springVar})}`
+    + `${rafVar}=__active?requestAnimationFrame(${stepName}):0}`;
+  const edits = [
+    { start: pressFn.start, end: pressFn.end, replacement: newPressSrc },
+    { start: releaseFn.start, end: releaseFn.end, replacement: newReleaseSrc },
+    { start: stepFn.start, end: stepFn.end, replacement: newStepSrc },
+    { start: mountFn.start, end: mountFn.end, replacement: text(mountFn).replace(mountAnchor, '') },
+  ];
+  for (const edit of edits.sort((a, b) => b.start - a.start)) {
+    source = source.slice(0, edit.start) + edit.replacement + source.slice(edit.end);
+  }
+  return source;
+}
+
+import { deflateSync, inflateSync } from 'node:zlib';
 import { parse } from 'acorn';

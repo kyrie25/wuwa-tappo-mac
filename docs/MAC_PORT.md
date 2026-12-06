@@ -62,13 +62,22 @@ The pet can start from bundled resources using the `__local_role_assets__` marke
 
 `tests/gallery-images.test.mjs` executes the original/prepared snapshot expressions, original catalog-loader function and image resolver. It reproduces the local-marker failure and verifies regional fallback, catalog loading, version forwarding and preservation of remote hosts. Both regional suites pass. An isolated macOS WKWebView harness using the actual Global Gallery component and live public data reproduced zero decoded thumbnails with the local marker, then decoded all 15 sampled character/emote thumbnails with the public host. This verifies rendering without an account; a complete real-account login flow is outside this check.
 
-## Chest countdowns across sleep
+## Chest countdowns and WebKit GPU efficiency
 
 The official frontend measures its server-synchronized clock and newly started chest deadlines with `performance.now()`. On macOS, WebKit excludes system sleep from this clock, so a minute with the lid closed could reduce a countdown by only the few seconds the Mac remained awake.
 
 `patchMacChestClock` in `scripts/patch-frontend.mjs`, applied during frontend preparation for both regions, uses `Date.now()` for those four clock reads. It retains the server timestamp and measures elapsed wall time from the synchronization point; newly started left/right timers use wall-time deadlines too. The existing timer refresh catches up on its first tick after wake, without replaying missed ticks. Animations and performance measurements retain their original clocks. The patch identifies the server synchronization, current-clock, chest-tick and restart roles, checks their shared bindings and requires exactly one clock read per target. Generated names can change; missing or ambiguous roles stop preparation. A renamed-symbol regression executes the resulting countdown behavior.
 
-`tests/chest-countdown.test.mjs` executes the original and prepared countdown functions with independent wall/awake clocks. It reproduces the lost sleep interval, then verifies full elapsed time, repeated sleep cycles, both newly started chest timers, expiry at zero, server resynchronization and login/readiness gates in both regional builds. These are simulated sleep tests; physical lid-close/wake and real account reward claims remain unverified. Manual/system wall-clock adjustments can affect the displayed estimate until server resynchronization. Reward eligibility and claiming remain controlled by the official service.
+`tests/chest-countdown.test.mjs` executes the original and prepared countdown functions with independent wall/awake clocks. It reproduces the lost sleep interval, then verifies full elapsed time, repeated sleep cycles, both newly started chest timers, expiry at zero, server resynchronization and login/readiness gates in both regional builds. These are simulated sleep tests; physical lid-close/wake and real account reward claims remain unverified. Manual/system wall-clock adjustments can change the displayed estimate until server resynchronization. Reward eligibility and claiming remain controlled by the official service.
+
+The official `RewardCountdownBubble` also applies a live SVG `<filter>` (`feColorMatrix` + `feComposite`) inside an alpha `<mask>`, a double CSS `filter: drop-shadow(...)`, and a `0.9s` linear `stroke-dasharray` transition updated every second. In macOS `WKWebView`, this drives continuous 60–120 FPS re-rasterization in `com.apple.WebKit.GPU` (~10–21% GPU CPU and ~90 MB of dirty unmapped graphics buffers on macOS 27.2.1, and a likely catalyst for multi-GB `WebKit.GPU` growth on macOS 27.3 beta builds). In addition, `EmotionMenu` starts an unconditional `requestAnimationFrame` spring loop on mount even when closed and idle.
+
+During frontend preparation for both regions:
+- `patchMacCountdownBubble` pre-bakes the `feColorMatrix` + `feComposite` dark-outline alpha mask from the bundled bubble PNG into a static PNG data URL at build time and removes the live SVG `<filter>`, preserving the exact hand-drawn outline clipping.
+- `patchMacCountdownCss` removes the CSS `filter: drop-shadow(...)` glow and the `0.9s` `stroke-dasharray` transition so the countdown ring steps cleanly once per second.
+- `patchMacEmotionMenuLoop` gates `EmotionMenu`'s spring loop so zero animation frames run while idle; it wakes on button press/release and stops automatically once springs settle.
+
+All three patches match structurally and stop preparation if upstream anchors change. `tests/gpu-optimization.test.mjs` verifies the pre-baked mask pixels, CSS removals, fail-fast guards, and `EmotionMenu`'s idle/wake/settle `requestAnimationFrame` lifecycle in both regions. Local `WKWebView` measurements on macOS 27.2.1 confirmed `com.apple.WebKit.GPU` drops from ~9.4–21% CPU / 113 MB footprint (90 MB dirty graphics) to 0.0% CPU / 65 MB footprint (49 MB dirty graphics). Behavior on macOS 27.3 beta remains a reporter acceptance check.
 
 ## App updates
 
@@ -78,11 +87,11 @@ Updater cryptographic signatures do not establish Apple Developer ID signing/not
 
 ## Builds, packaging and release policy
 
-Node is pinned in `.node-version`; Rust is pinned in `rust-toolchain.toml`. GitHub action internals use their own supported runtime independently of the repository Node version. The updater dependency requires Rust 1.90 or newer; the pinned toolchain is newer than that minimum.
+Node is pinned in `.node-version`; Rust is pinned in `rust-toolchain.toml`. GitHub action internals use their own supported runtime independently of the repository Node version. Tauri 2.13.0 (`wry` 0.58.2, `tao` 0.38.0, `muda` 0.22.2) requires Rust 1.92 or newer; the pinned toolchain is newer than that minimum. Upgrading `wry` to 0.58.2 also fixes its macOS `WKURLSchemeHandler` and `webview_id` memory leak on webview creation/teardown.
 
 `scripts/package-macos.sh` checks bundle identity, architecture, code signature, embedded regional resources and distribution notices. It excludes user directories, builds ZIP/DMG packages and verifies the DMG. DMG capacity uses logical file sizes plus filesystem headroom. Tagged builds require the pinned self-signed app certificate and additionally create `.app.tar.gz` archives and version-bound updater signatures. CI must pass both regions before publishing the complete set. Ordinary source/PR builds remain ad-hoc signed; releases are not notarized.
 
-Releases run on manual Release dispatch, a new Mac version-tag push, or Sync's explicit dispatch after a validated unchanged-contract official update. Ordinary file/branch changes never release. Manual compatibility adaptations require an explicitly requested release. A new official version starts at Mac revision 1; subsequent port releases increment that revision. Publish Mac packages/signatures only; never publish installer resources, signing keys, account data, caches or logs.
+Releases run on manual Release dispatch, a new Mac version-tag push, or Sync's explicit dispatch after a validated unchanged-contract official update. Manual dispatches and tag pushes also support prerelease/beta tags (`vBASE-mac.REVISION-beta.N`, `-alpha.N`, `-rc.N`), published with GitHub's `--prerelease` flag so stable releases and automatic stable updates are unaffected. Ordinary file/branch changes never release. Manual compatibility adaptations require an explicitly requested release. A new official version starts at Mac revision 1; subsequent port releases increment that revision. Publish Mac packages/signatures only; never publish installer resources, signing keys, account data, caches or logs.
 
 ## Verification and remaining limits
 

@@ -135,7 +135,7 @@ hdiutil verify "$STAGE/$NAME.dmg"
 if [ -n "${WUWA_FORK_VERSION:-}" ]; then
   phase 'Create signed updater package'
   test -n "${TAURI_SIGNING_PRIVATE_KEY:-}"
-  [[ "$WUWA_FORK_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-mac\.[0-9]+$ ]]
+  [[ "$WUWA_FORK_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-mac\.[0-9]+(-[a-z]([a-z0-9-]*[a-z0-9])?\.[0-9]+)?$ ]]
   COPYFILE_DISABLE=1 tar -czf "$STAGE/$NAME.app.tar.gz" -C "$STAGE/dmg" "$PRODUCT_NAME.app"
   # Bind the signed bytes to the fork revision, independently of the resource version.
   node "$ROOT/node_modules/@tauri-apps/cli/tauri.js" signer sign \

@@ -19,29 +19,81 @@ const MAX_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
 const PINNED_CODESIGN_CERT_SHA1: &str = "2cac677447fe1ecb3737ffdd2746f996e363f44b";
 const HANDOFF_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Version([u64; 4]);
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Version {
+    numbers: [u64; 4],
+    prerelease: Option<(String, u64)>,
+}
+
+impl Ord for Version {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.numbers.cmp(&other.numbers).then_with(|| {
+            match (&self.prerelease, &other.prerelease) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (Some(left), Some(right)) => left.cmp(right),
+            }
+        })
+    }
+}
+
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
 
 impl Version {
+    fn stable(numbers: [u64; 4]) -> Self {
+        Self {
+            numbers,
+            prerelease: None,
+        }
+    }
+
+    fn parse_component(part: &str) -> Option<u64> {
+        if part.is_empty()
+            || !part.bytes().all(|c| c.is_ascii_digit())
+            || (part.len() > 1 && part.starts_with('0'))
+        {
+            return None;
+        }
+        part.parse().ok()
+    }
+
     fn parse(tag: &str) -> Option<Self> {
-        let (base, revision) = tag.strip_prefix('v')?.split_once("-mac.")?;
-        let parts = base.split('.').chain(std::iter::once(revision));
-        let values: Vec<_> = parts
-            .map(|part| {
-                if part.is_empty()
-                    || !part.bytes().all(|c| c.is_ascii_digit())
-                    || (part.len() > 1 && part.starts_with('0'))
+        let (base, rest) = tag.strip_prefix('v')?.split_once("-mac.")?;
+        let (revision, prerelease) = match rest.split_once('-') {
+            Some((rev, pre)) => {
+                let (label, number) = pre.split_once('.')?;
+                if label.is_empty()
+                    || !label.as_bytes()[0].is_ascii_lowercase()
+                    || label.ends_with('-')
+                    || !label
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
                 {
                     return None;
                 }
-                part.parse().ok()
-            })
-            .collect::<Option<_>>()?;
-        Some(Self(values.try_into().ok()?))
+                (rev, Some((label.to_string(), Self::parse_component(number)?)))
+            }
+            None => (rest, None),
+        };
+        let parts = base.split('.').chain(std::iter::once(revision));
+        let values: Vec<_> = parts.map(Self::parse_component).collect::<Option<_>>()?;
+        Some(Self {
+            numbers: values.try_into().ok()?,
+            prerelease,
+        })
     }
 
-    fn base(self) -> String {
-        format!("{}.{}.{}", self.0[0], self.0[1], self.0[2])
+    fn is_stable(&self) -> bool {
+        self.prerelease.is_none()
+    }
+
+    fn base(&self) -> String {
+        format!("{}.{}.{}", self.numbers[0], self.numbers[1], self.numbers[2])
     }
 }
 
@@ -126,7 +178,7 @@ fn os_version(value: &str) -> Option<[u64; 3]> {
     Some(result)
 }
 
-fn minimum_os(release: &Release, version: Version) -> Result<[u64; 3], String> {
+fn minimum_os(release: &Release, version: &Version) -> Result<[u64; 3], String> {
     let marker = "<!-- wuwa-mac-minimum: ";
     let body = release.body.as_deref().unwrap_or("");
     if let Some((_, tail)) = body.split_once(marker) {
@@ -137,7 +189,7 @@ fn minimum_os(release: &Release, version: Version) -> Result<[u64; 3], String> {
         return os_version(value).ok_or("Invalid minimum macOS release metadata".into());
     }
     // These published legacy packages predate the metadata and require macOS 13.
-    if version >= Version([1, 0, 3, 1]) && version <= Version([1, 0, 3, 3]) {
+    if version >= &Version::stable([1, 0, 3, 1]) && version <= &Version::stable([1, 0, 3, 3]) {
         return Ok([13, 0, 0]);
     }
     Err("The release does not declare its minimum macOS version. Open Wuwa Tappo’s Releases to check compatibility.".into())
@@ -162,8 +214,8 @@ fn select_release(
     let Some((version, release)) = releases
         .iter()
         .filter(|r| !r.draft && !r.prerelease)
-        .filter_map(|r| Version::parse(&r.tag_name).map(|v| (v, r)))
-        .max_by_key(|(v, _)| *v)
+        .filter_map(|r| Version::parse(&r.tag_name).filter(Version::is_stable).map(|v| (v, r)))
+        .max_by(|(left, _), (right, _)| left.cmp(right))
     else {
         return Ok(result);
     };
@@ -171,7 +223,7 @@ fn select_release(
     if release.html_url != release_url {
         return Err("Invalid Wuwa Tappo release URL".into());
     }
-    result.status = if installed.is_some_and(|v| version <= v) {
+    result.status = if installed.as_ref().is_some_and(|v| &version <= v) {
         "upToDate"
     } else if installed.is_some() {
         "available"
@@ -185,7 +237,7 @@ fn select_release(
     if arch != "aarch64" {
         return Err("No Wuwa Tappo update package is available for this Mac architecture".into());
     }
-    let minimum = minimum_os(release, version)?;
+    let minimum = minimum_os(release, &version)?;
     if os_version(os).ok_or("Could not determine this Mac’s macOS version")? < minimum {
         return Err(format!(
             "The latest release requires macOS {}.{} or later. This Mac runs {os}.",
@@ -223,7 +275,7 @@ fn select_release(
         (Some(package), Some(signature)) if package.size <= MAX_PACKAGE_BYTES && signature.size <= 16 * 1024 => Some(UpdatePackage {
             url: package.browser_download_url.clone(), signature_url: signature.browser_download_url.clone(), size: package.size,
         }),
-        (None, None) if version <= Version([1, 0, 3, 4]) => None,
+        (None, None) if version <= Version::stable([1, 0, 3, 4]) => None,
         _ => return Err("The release’s signed updater package is missing or incomplete. Try again after publication finishes.".into()),
     };
     result.release = Some(AvailableRelease {
@@ -660,11 +712,32 @@ mod tests {
             "v1.0.3-mac.01",
             "v1.0.3-mac.-1",
             "v1.0.3-mac.3-dev",
+            "v1.0.3-mac.3-beta.01",
+            "v1.0.3-mac.3-BETA.1",
+            "v1.0.3-mac.3-beta-.1",
             "v1.0.3.4-mac.1",
             "v1.0.3-mac.18446744073709551616",
         ] {
             assert!(Version::parse(value).is_none(), "{value}");
         }
+        assert!(Version::parse("v1.0.6-mac.4").unwrap() < Version::parse("v1.0.6-mac.5-alpha.1").unwrap());
+        assert!(Version::parse("v1.0.6-mac.5-alpha.1").unwrap() < Version::parse("v1.0.6-mac.5-beta.1").unwrap());
+        assert!(Version::parse("v1.0.6-mac.5-beta.1").unwrap() < Version::parse("v1.0.6-mac.5-beta.2").unwrap());
+        assert!(Version::parse("v1.0.6-mac.5-beta.2").unwrap() < Version::parse("v1.0.6-mac.5-rc.1").unwrap());
+        assert!(Version::parse("v1.0.6-mac.5-rc.1").unwrap() < Version::parse("v1.0.6-mac.5").unwrap());
+    }
+
+    #[test]
+    fn prerelease_builds_ignore_other_prereleases_and_upgrade_to_matching_stable() {
+        let releases = vec![release("v1.0.6-mac.4"), release("v1.0.6-mac.5-beta.1")];
+        // Even if GitHub prerelease flag is unset, a prerelease tag is excluded from stable discovery.
+        let stable_check = check(&releases, Some("v1.0.6-mac.4"), Region::Global).unwrap();
+        assert_eq!(stable_check.status, "upToDate");
+        let beta_on_older_stable = check(&[release("v1.0.6-mac.4")], Some("v1.0.6-mac.5-beta.1"), Region::Global).unwrap();
+        assert_eq!(beta_on_older_stable.status, "upToDate");
+        let beta_to_stable = check(&[release("v1.0.6-mac.5")], Some("v1.0.6-mac.5-beta.1"), Region::Global).unwrap();
+        assert_eq!(beta_to_stable.status, "available");
+        assert!(beta_to_stable.release.unwrap().can_install);
     }
 
     #[test]

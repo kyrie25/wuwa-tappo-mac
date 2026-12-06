@@ -22,7 +22,7 @@ Updater signatures use project-owned keys and are independent of app code signin
 
 ## App version and compatibility
 
-CI embeds `WUWA_FORK_VERSION` from the exact release ref, separately from Cargo's official resource version. Tags use `vMAJOR.MINOR.PATCH-mac.REVISION`; all four components compare numerically, so mac.10 follows mac.9. The build script rejects malformed/overflowed revisions, leading zeros and resource-version mismatches. Source builds show **Development build** and require manual installation rather than claiming a release identity.
+CI embeds `WUWA_FORK_VERSION` from the exact release ref, separately from Cargo's official resource version. Stable tags use `vMAJOR.MINOR.PATCH-mac.REVISION`; prerelease tags append `-LABEL.NUM` (for example `v1.0.6-mac.5-beta.1` or `v1.0.6-mac.5-rc.1`). All numeric components compare numerically, so `mac.10` follows `mac.9`, and any `mac.N-beta.K` compares older than stable `mac.N` while newer than `mac.(N-1)`. The build script rejects malformed/overflowed revisions, invalid prerelease labels, leading zeros and resource-version mismatches. Stable update discovery excludes GitHub drafts, GitHub prereleases and prerelease tags; installed prerelease builds can still upgrade cleanly to the matching or newer stable release once published. Source builds show **Development build** and require manual installation rather than claiming a release identity.
 
 The native Mac version comparator decides eligibility before creating the Tauri update. This is necessary because the resource version remains 1.0.3 while Mac releases such as 1.0.3-mac.5 use a distinct revision. The signature is bound to that full app version, not 1.0.3.
 
@@ -43,7 +43,7 @@ The reusable build workflow accepts regional updater secrets, exposed only to pa
 
 ## Publishing from GitHub
 
-Use **Actions → Release → Run workflow**. Leave the tag blank for the next Mac revision, or specify an existing tag to retry it. Supply changelog bullet points unless the tagged source already has a matching prepared release-notes file. The workflow pins the source commit and notes before building both regions; publication waits for tests, signing and all eight packages. A new Mac version-tag push also triggers Release when its prepared notes are committed. Branch/file changes alone do not. Compatible official updates verified and merged by Sync are the sole automatic-release exception; see [synchronization](SYNCHRONIZATION.md#automatic-compatible-updates).
+Use **Actions → Release → Run workflow**. Leave the tag blank for the next Mac revision, or specify an existing tag to retry it. Enable **prerelease** (or pass a suffixed tag such as `v1.0.6-mac.5-beta.1`) to publish a GitHub prerelease without moving `latest`; leaving `tag` blank with **prerelease** enabled selects the next `-beta.N` revision for the upcoming Mac revision. Supply changelog bullet points unless the tagged source already has a matching prepared release-notes file. The workflow pins the source commit and notes before building both regions; publication waits for tests, signing and all eight packages. A new Mac version-tag push (stable or prerelease) also triggers Release when its prepared notes are committed. Branch/file changes alone do not. Compatible official updates verified and merged by Sync are the sole automatic-release exception; see [synchronization](SYNCHRONIZATION.md#automatic-compatible-updates).
 
 ## Key management
 

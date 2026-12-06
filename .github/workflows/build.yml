@@ -54,7 +54,7 @@ jobs:
           BUILD_REF: ${{ inputs.ref || github.ref }}
         shell: bash
         run: |
-          if [[ "$BUILD_REF" =~ ^(refs/tags/)?(v[0-9]+\.[0-9]+\.[0-9]+-mac\.[0-9]+)$ ]]; then
+          if [[ "$BUILD_REF" =~ ^(refs/tags/)?(v[0-9]+\.[0-9]+\.[0-9]+-mac\.[0-9]+(-[a-z]([a-z0-9-]*[a-z0-9])?\.[0-9]+)?)$ ]]; then
             echo "WUWA_FORK_VERSION=${BASH_REMATCH[2]}" >> "$GITHUB_ENV"
           fi
       - name: Verify stable signing and Keychain continuity

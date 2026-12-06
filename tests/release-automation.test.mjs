@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile, copyFile } from 'node:fs/promi
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { prepareRelease, releaseNotes, releaseTag } from '../scripts/prepare-release.mjs';
+import { isPrereleaseTag, prepareRelease, releaseNotes, releaseTag } from '../scripts/prepare-release.mjs';
 import { mergeCandidate, requestOfficialRelease } from '../scripts/release-official.mjs';
 import { candidateFiles, prepareCompatibleMetadata } from '../scripts/upstream-review.mjs';
 import { getRegionProfile } from '../scripts/regions.mjs';
@@ -15,7 +15,15 @@ test('release versions select the next numeric revision and reject mismatched or
   assert.equal(releaseTag('1.0.3', ['v1.0.3-mac.9', 'v1.0.3-mac.2', 'v1.0.2-mac.50']), 'v1.0.3-mac.10');
   assert.equal(releaseTag('1.0.4', ['v1.0.3-mac.9']), 'v1.0.4-mac.1');
   assert.equal(releaseTag('1.0.3', [], 'v1.0.3-mac.7'), 'v1.0.3-mac.7');
-  for (const tag of ['v1.0.4-mac.1', 'v1.0.3-mac.01', 'v1.0.3-mac.18446744073709551616', '--help', 'v1.0.3-mac.1\nfoo']) assert.throws(() => releaseTag('1.0.3', [], tag));
+  assert.equal(releaseTag('1.0.6', ['v1.0.6-mac.4', 'v1.0.6-mac.5-beta.1']), 'v1.0.6-mac.5');
+  assert.equal(releaseTag('1.0.6', ['v1.0.6-mac.4'], '', { prerelease: true }), 'v1.0.6-mac.5-beta.1');
+  assert.equal(releaseTag('1.0.6', ['v1.0.6-mac.4', 'v1.0.6-mac.5-beta.1'], '', { prerelease: true }), 'v1.0.6-mac.5-beta.2');
+  assert.equal(releaseTag('1.0.6', [], 'v1.0.6-mac.5-rc.1', { prerelease: true }), 'v1.0.6-mac.5-rc.1');
+  assert.equal(releaseTag('1.0.6', [], 'v1.0.6-mac.5-alpha.2'), 'v1.0.6-mac.5-alpha.2');
+  assert.equal(isPrereleaseTag('v1.0.6-mac.5-beta.1'), true);
+  assert.equal(isPrereleaseTag('v1.0.6-mac.5'), false);
+  assert.throws(() => releaseTag('1.0.6', [], 'v1.0.6-mac.5', { prerelease: true }), /must use a prerelease tag/);
+  for (const tag of ['v1.0.4-mac.1', 'v1.0.3-mac.01', 'v1.0.3-mac.18446744073709551616', 'v1.0.3-mac.1-beta', 'v1.0.3-mac.1-beta.01', 'v1.0.3-mac.1-BETA.1', 'v1.0.3-mac.1-beta-.1', '--help', 'v1.0.3-mac.1\nfoo']) assert.throws(() => releaseTag('1.0.3', [], tag));
 });
 
 test('manual notes require a changelog or a correctly structured prepared file', () => {
@@ -45,13 +53,21 @@ test('manual preparation tags exactly the selected commit and can retry an exist
     prepareRelease({projectRoot:directory,environment,execute});
     assert.equal(git(['rev-parse','v1.0.3-mac.10']),sha);
     assert.deepEqual(pushes,[['push','origin','refs/tags/v1.0.3-mac.10']]);
-    assert.match(await readFile(environment.GITHUB_OUTPUT,'utf8'),new RegExp(`tag=v1.0.3-mac.10\\nsha=${sha}`));
+    assert.match(await readFile(environment.GITHUB_OUTPUT,'utf8'),new RegExp(`tag=v1.0.3-mac.10\\nsha=${sha}\\nprerelease=false`));
     prepareRelease({projectRoot:directory,environment:{...environment,RELEASE_TAG:'v1.0.3-mac.10'},execute});assert.equal(pushes.length,1);
+    const betaEnv={...environment,RELEASE_PRERELEASE:'true',GITHUB_OUTPUT:path.join(directory,'output-beta')};
+    prepareRelease({projectRoot:directory,environment:betaEnv,execute});
+    assert.equal(git(['rev-parse','v1.0.3-mac.11-beta.1']),sha);
+    assert.match(await readFile(betaEnv.GITHUB_OUTPUT,'utf8'),new RegExp(`tag=v1.0.3-mac.11-beta.1\\nsha=${sha}\\nprerelease=true`));
+    const rcEnv={...environment,RELEASE_TAG:'v1.0.3-mac.11-rc.1',GITHUB_OUTPUT:path.join(directory,'output-rc')};
+    prepareRelease({projectRoot:directory,environment:rcEnv,execute});
+    assert.match(await readFile(rcEnv.GITHUB_OUTPUT,'utf8'),new RegExp(`tag=v1.0.3-mac.11-rc.1\\nsha=${sha}\\nprerelease=true`));
+    assert.equal(pushes.length,3);
     assert.throws(()=>prepareRelease({projectRoot:directory,environment:{...environment,RELEASE_TAG:'v1.0.3-mac.11',RELEASE_CHANGELOG:''},execute}),/Enter a changelog/);
-    assert.equal(git(['tag','--list','v1.0.3-mac.11']),'');assert.equal(pushes.length,1);
+    assert.equal(git(['tag','--list','v1.0.3-mac.11']),'');assert.equal(pushes.length,3);
     await writeFile(path.join(directory,'upstream-global.json'),'{"version":"1.0.4"}');git(['add','.']);git(['commit','-m','mismatch']);
     assert.throws(()=>prepareRelease({projectRoot:directory,environment:{...environment,GITHUB_SHA:git(['rev-parse','HEAD'])},execute}),/same reviewed official version/);
-    assert.equal(pushes.length,1);
+    assert.equal(pushes.length,3);
   } finally { await rm(directory,{recursive:true,force:true}); }
 });
 

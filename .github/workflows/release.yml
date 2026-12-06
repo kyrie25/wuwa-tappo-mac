@@ -6,9 +6,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Version tag; leave blank to select the next Mac revision
+        description: Version tag (e.g. v1.0.6-mac.5 or v1.0.6-mac.5-beta.1); leave blank to auto-select
         required: false
         type: string
+      prerelease:
+        description: Publish as a GitHub prerelease (e.g. beta/rc) instead of latest stable
+        required: false
+        default: false
+        type: boolean
       changelog:
         description: Changelog bullet points (required unless the tag has prepared notes)
         required: false
@@ -30,6 +35,7 @@ jobs:
     outputs:
       tag: ${{ steps.release.outputs.tag }}
       sha: ${{ steps.release.outputs.sha }}
+      prerelease: ${{ steps.release.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -41,6 +47,7 @@ jobs:
         id: release
         env:
           RELEASE_TAG: ${{ inputs.tag || (github.event_name == 'push' && github.ref_name) || '' }}
+          RELEASE_PRERELEASE: ${{ inputs.prerelease || false }}
           RELEASE_CHANGELOG: ${{ inputs.changelog }}
         run: node scripts/prepare-release.mjs
       - uses: actions/upload-artifact@v7.0.2
@@ -79,10 +86,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-mac\.[0-9]+$ ]]
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-mac\.[0-9]+(-[a-z]([a-z0-9-]*[a-z0-9])?\.[0-9]+)?$ ]]
           for REGION in CN Global; do
             for EXT in zip dmg app.tar.gz app.tar.gz.sig; do
               PACKAGES=(dist/WuwaTappo-"$REGION"-Mac-*-arm64."$EXT")
@@ -93,7 +101,15 @@ jobs:
           test -s "$NOTES"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/*.zip dist/*.dmg dist/*.app.tar.gz dist/*.app.tar.gz.sig --clobber
-            gh release edit "$TAG" --title "$TAG" --notes-file "$NOTES"
+            if [[ "$PRERELEASE" == "true" ]]; then
+              gh release edit "$TAG" --title "$TAG" --notes-file "$NOTES" --prerelease
+            else
+              gh release edit "$TAG" --title "$TAG" --notes-file "$NOTES" --prerelease=false --latest
+            fi
           else
-            gh release create "$TAG" dist/*.zip dist/*.dmg dist/*.app.tar.gz dist/*.app.tar.gz.sig --verify-tag --title "$TAG" --notes-file "$NOTES" --latest
+            if [[ "$PRERELEASE" == "true" ]]; then
+              gh release create "$TAG" dist/*.zip dist/*.dmg dist/*.app.tar.gz dist/*.app.tar.gz.sig --verify-tag --title "$TAG" --notes-file "$NOTES" --prerelease
+            else
+              gh release create "$TAG" dist/*.zip dist/*.dmg dist/*.app.tar.gz dist/*.app.tar.gz.sig --verify-tag --title "$TAG" --notes-file "$NOTES" --latest
+            fi
           fi
