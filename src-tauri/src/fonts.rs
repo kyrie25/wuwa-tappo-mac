@@ -344,17 +344,58 @@ fn resolve_source_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Err("bundled fonts directory is unavailable".into())
 }
 
+fn cleanup_legacy_cache_dir(legacy_dir: &Path) {
+    if !legacy_dir.is_dir() {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(legacy_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("ttf" | "otf" | "woff2")
+                )
+            {
+                let _ = unregister_font_url(&path);
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(legacy_dir);
+}
+
+fn sandbox_readable_font_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let home = app.path().home_dir().map_err(|e| e.to_string())?;
+    Ok(home
+        .join("Library/Fonts")
+        .join(format!(".{}", app.config().identifier)))
+}
+
 pub fn setup(app: &AppHandle) -> Result<(), String> {
     if app.try_state::<FontRegistry>().is_some() {
         return Ok(());
     }
+    if let Ok(app_cache) = app.path().app_cache_dir() {
+        cleanup_legacy_cache_dir(&app_cache.join("fonts"));
+    }
     let source_dir = resolve_source_dir(app)?;
-    let cache_dir = app
-        .path()
-        .app_cache_dir()
-        .map_err(|e| e.to_string())?
-        .join("fonts");
+    // WebKit's WebContent Seatbelt sandbox blocks reading font files from
+    // ~/Library/Caches, ~/Library/Application Support, and /tmp, while
+    // allowing ~/Library/Fonts. Storing decoded SFNTs in a hidden dot-directory
+    // under ~/Library/Fonts lets WebKit read them without Font Book or fontd
+    // auto-activating them outside this app's session registration.
+    let cache_dir = sandbox_readable_font_dir(app)?;
     let registry = FontRegistry::register_from_dirs(&source_dir, &cache_dir)?;
+    let count = registry
+        .registered
+        .lock()
+        .map(|paths| paths.len())
+        .unwrap_or(0);
+    let _ = crate::system::write_message(
+        app,
+        "info",
+        &format!("[FONTS] registered count={count} scope=session"),
+    );
     if !app.manage(registry) {
         // Another concurrent startup already registered fonts.
         return Ok(());
@@ -401,6 +442,7 @@ mod tests {
     }
 
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    static CORETEXT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn resolved_postscript_name(requested: &str) -> String {
         unsafe {
@@ -454,6 +496,7 @@ mod tests {
 
     #[test]
     fn decodes_caches_prunes_and_registers_all_bundled_fonts_with_coretext() {
+        let _guard = CORETEXT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../build/fonts");
         assert!(
             source_dir.is_dir(),
@@ -528,5 +571,24 @@ mod tests {
             .err()
             .expect("empty font directory must return an error");
         assert!(err.contains("no bundled .woff2 fonts"));
+    }
+
+    #[test]
+    fn legacy_cache_cleanup_unregisters_and_removes_directory() {
+        let _guard = CORETEXT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../build/fonts");
+        let legacy = TempDir::new("legacy-cache");
+        let legacy_fonts = legacy.0.join("fonts");
+        let registry = FontRegistry::register_from_dirs(&source_dir, &legacy_fonts).unwrap();
+        assert_eq!(resolved_postscript_name("Prompt-Bold"), "Prompt-Bold");
+        // Forget the registry without unregistering so we simulate an orphaned legacy registration.
+        std::mem::forget(registry);
+        cleanup_legacy_cache_dir(&legacy_fonts);
+        assert!(!legacy_fonts.exists(), "legacy font cache directory should be removed");
+        assert_ne!(
+            resolved_postscript_name("Prompt-Bold"),
+            "Prompt-Bold",
+            "legacy session font registration should be unregistered"
+        );
     }
 }

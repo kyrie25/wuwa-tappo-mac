@@ -96,6 +96,11 @@ fn begin_session(app: tauri::AppHandle, mode: startup::SessionMode) -> Result<()
         let font_setup = tauri::async_runtime::spawn_blocking(move || {
             if let Err(error) = fonts::setup(&font_app) {
                 eprintln!("Bundled font registration failed: {error}");
+                let _ = system::write_message(
+                    &font_app,
+                    "error",
+                    &format!("[FONTS] registration_failed error={error}"),
+                );
             }
         });
         let session = if mode == startup::SessionMode::Memory {
