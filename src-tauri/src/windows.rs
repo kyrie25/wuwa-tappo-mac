@@ -65,6 +65,9 @@ pub const COMMANDS: &[&str] = &[
 #[derive(Default)]
 pub struct WindowState {
     hit: RwLock<HitState>,
+    /// Click-through state last applied to the main window. Only the main thread
+    /// writes it; the cursor poll reads it to skip redundant syncs.
+    cursor_ignored: AtomicBool,
     update: Mutex<Value>,
     maintenance: Mutex<Option<Value>>,
     panel_collapsed: Mutex<bool>,
@@ -82,13 +85,69 @@ struct MainGeometry {
     scale: f64,
 }
 
+/// `regions` are the padded visual regions (own pet, room cats, toasts) and
+/// `input_regions` the exact interactive areas, with room cats tagged by
+/// `member_id`. Windows covers the latter with native input child windows; macOS
+/// has none, so the main window itself captures clicks there. Drag-time updates
+/// omit `input_regions`, so the last reported set is kept until it changes.
 #[derive(Default)]
 struct HitState {
     regions: Vec<HitRegion>,
     input_regions: Vec<HitRegion>,
+    has_input_regions: bool,
     window_passthrough: bool,
-    force_ignore: bool,
+    chest_only_input: bool,
     swallow: bool,
+    monitor_switch_ignore: bool,
+}
+
+impl HitState {
+    fn apply(&mut self, update: HitUpdate) {
+        self.regions = update.regions;
+        if update.update_native_input {
+            self.input_regions = update.input_regions;
+            self.has_input_regions = true;
+        }
+        self.window_passthrough = update.window_passthrough;
+        self.chest_only_input = update.chest_only_input;
+    }
+
+    fn resolve_member(&self, x: f64, y: f64) -> Option<u64> {
+        if self.monitor_switch_ignore || self.window_passthrough || self.chest_only_input {
+            return None;
+        }
+        // The own pet's controls stack above the room cats and win any overlap.
+        if self
+            .input_regions
+            .iter()
+            .any(|r| r.member_id.is_none() && r.contains(x, y))
+        {
+            return None;
+        }
+        self.input_regions
+            .iter()
+            .rev()
+            .find(|r| r.member_id.is_some() && r.contains(x, y))
+            .and_then(|r| r.member_id)
+    }
+
+    fn should_ignore_cursor(&self, x: f64, y: f64) -> bool {
+        if self.monitor_switch_ignore {
+            return true;
+        }
+        if self.swallow {
+            return false;
+        }
+        if self.window_passthrough {
+            return true;
+        }
+        let regions = if self.chest_only_input || self.has_input_regions {
+            &self.input_regions
+        } else {
+            &self.regions
+        };
+        !regions.iter().any(|r| r.contains(x, y))
+    }
 }
 
 #[derive(Deserialize)]
@@ -101,6 +160,8 @@ struct HitUpdate {
     update_native_input: bool,
     #[serde(default)]
     window_passthrough: bool,
+    #[serde(default)]
+    chest_only_input: bool,
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -395,6 +456,46 @@ fn close(app: &AppHandle, label: &str) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
+/// Applies the main window's click-through state. Only the main thread calls
+/// this, with no hit-state lock held across the window call; the cursor poll only
+/// schedules `sync_cursor_ignore`, so the window and `cursor_ignored` never drift.
+fn apply_cursor_ignore(app: &AppHandle, ignored: bool) -> Result<(), String> {
+    let state = app.state::<WindowState>();
+    if state.cursor_ignored.load(Ordering::Acquire) == ignored {
+        return Ok(());
+    }
+    main_window(app)?
+        .set_ignore_cursor_events(ignored)
+        .map_err(err)?;
+    state.cursor_ignored.store(ignored, Ordering::Release);
+    Ok(())
+}
+
+/// Cursor position in main-window CSS pixels.
+fn cursor_position_in_main_window(window: &WebviewWindow) -> Result<(f64, f64), String> {
+    let scale = window.scale_factor().map_err(err)?;
+    let origin = window.inner_position().map_err(err)?;
+    let cursor = window.cursor_position().map_err(err)?;
+    let primary_scale = window
+        .primary_monitor()
+        .map_err(err)?
+        .ok_or("No primary display")?
+        .scale_factor();
+    Ok((
+        cursor.x / primary_scale - origin.x as f64 / scale,
+        cursor.y / primary_scale - origin.y as f64 / scale,
+    ))
+}
+
+/// Recomputes click-through from the current hit regions and cursor position.
+/// Must run on the main thread.
+fn sync_cursor_ignore(app: &AppHandle) -> Result<(), String> {
+    let (x, y) = cursor_position_in_main_window(&main_window(app)?)?;
+    let state = app.state::<WindowState>();
+    let ignored = state.hit.read().map_err(err)?.should_ignore_cursor(x, y);
+    apply_cursor_ignore(app, ignored)
+}
+
 pub fn dispatch(
     app: &AppHandle,
     label: &str,
@@ -554,22 +655,17 @@ pub fn dispatch(
             {
                 return Err("Invalid hit region geometry".into());
             }
-            let mut hit = state.hit.write().map_err(err)?;
-            hit.regions = update.regions;
-            if update.update_native_input {
-                hit.input_regions = update.input_regions;
-            }
-            hit.window_passthrough = update.window_passthrough;
-            hit.force_ignore = false;
+            state.hit.write().map_err(err)?.apply(update);
+            sync_cursor_ignore(app)?;
         }
         "set_main_force_cursor_ignore" => {
-            state.hit.write().map_err(err)?.force_ignore = args
-                .get("enabled")
+            // Windows fulfills this with native input child windows over the
+            // WebView. macOS has none, so the main window keeps capturing its
+            // hit regions; the request only resynchronizes click-through.
+            args.get("enabled")
                 .and_then(Value::as_bool)
                 .ok_or("Missing enabled state")?;
-            main_window(app)?
-                .set_ignore_cursor_events(true)
-                .map_err(err)?;
+            sync_cursor_ignore(app)?;
         }
         "set_main_swallow_mouse" => {
             let enabled = args
@@ -577,11 +673,7 @@ pub fn dispatch(
                 .and_then(Value::as_bool)
                 .ok_or("Missing enabled state")?;
             state.hit.write().map_err(err)?.swallow = enabled;
-            if enabled {
-                main_window(app)?
-                    .set_ignore_cursor_events(false)
-                    .map_err(err)?;
-            }
+            sync_cursor_ignore(app)?;
         }
         "set_main_window_fullscreen_shell" => {
             if let Some(bounds) = args.get("payload") {
@@ -591,16 +683,17 @@ pub fn dispatch(
             }
         }
         "set_main_window_monitor_bounds" => {
-            let w = main_window(app)?;
-            w.set_ignore_cursor_events(true).map_err(err)?;
-            state.hit.write().map_err(err)?.force_ignore = true;
-            if let Err(error) = fit_shell_to_target(&w, payload(args)) {
-                state.hit.write().map_err(err)?.force_ignore = false;
+            apply_cursor_ignore(app, true)?;
+            state.hit.write().map_err(err)?.monitor_switch_ignore = true;
+            if let Err(error) = fit_shell_to_target(&main_window(app)?, payload(args)) {
+                state.hit.write().map_err(err)?.monitor_switch_ignore = false;
+                sync_cursor_ignore(app)?;
                 return Err(error);
             }
         }
         "finish_main_window_monitor_switch" => {
-            state.hit.write().map_err(err)?.force_ignore = false;
+            state.hit.write().map_err(err)?.monitor_switch_ignore = false;
+            sync_cursor_ignore(app)?;
         }
         "set_main_window_content_bounds" => {
             let p = payload(args);
@@ -708,7 +801,7 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
     let w = build_window(app, "main", "/", (900., 650.), false)?;
     fullscreen_shell(app)?;
     refresh_geometry(app, "main")?;
-    w.set_ignore_cursor_events(true).map_err(err)?;
+    apply_cursor_ignore(app, true)?;
     w.show().map_err(err)?;
     if cfg!(debug_assertions) && std::env::args().any(|arg| arg == "--inspect") {
         w.open_devtools();
@@ -718,17 +811,15 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
         .set_member_resolver(move |x, y| {
             let state = app_for_input.state::<WindowState>();
             let geometry = state.main_geometry.read().ok()?;
+            if !geometry.scale.is_finite() || geometry.scale <= 0.0 {
+                return None;
+            }
             let (x, y) = (
                 x / geometry.scale - geometry.left,
                 y / geometry.scale - geometry.top,
             );
             let hit = state.hit.read().ok()?;
-            hit.input_regions
-                .iter()
-                .chain(hit.regions.iter())
-                .rev()
-                .find(|r| r.contains(x, y))
-                .and_then(|r| r.member_id)
+            hit.resolve_member(x, y)
         })?;
     let app_for_auxiliary = app.clone();
     app.state::<crate::input::InputMonitor>()
@@ -755,57 +846,327 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
             eprintln!("Could not schedule input counting restart: {error}");
         }
     });
+    // Cursor movement between regions needs polling. Every state change already
+    // syncs itself on the main thread, so the poll only schedules a sync when the
+    // applied window state lags the regions.
     std::thread::spawn({
         let app = app.clone();
-        move || {
-            let mut previous = None;
-            loop {
-                if app.state::<WindowState>().stop.load(Ordering::Acquire) {
-                    break;
-                }
-                if let Some(w) = app.get_webview_window("main") {
-                    let result = (|| -> Result<(), String> {
-                        let scale = w.scale_factor().map_err(err)?;
-                        let origin = w.inner_position().map_err(err)?;
-                        let cursor = w.cursor_position().map_err(err)?;
-                        let primary_scale = w
-                            .primary_monitor()
-                            .map_err(err)?
-                            .ok_or("No primary display")?
-                            .scale_factor();
-                        let x = cursor.x / primary_scale - origin.x as f64 / scale;
-                        let y = cursor.y / primary_scale - origin.y as f64 / scale;
-                        let state = app.state::<WindowState>();
-                        let h = state.hit.read().map_err(err)?;
-                        let ignored = if h.swallow {
-                            false
-                        } else if h.force_ignore {
-                            true
-                        } else {
-                            let regions = if h.window_passthrough {
-                                &h.input_regions
-                            } else {
-                                &h.regions
-                            };
-                            !regions.iter().any(|r| r.contains(x, y))
-                        };
-                        drop(h);
-                        if previous != Some(ignored) {
-                            w.set_ignore_cursor_events(ignored).map_err(err)?;
-                            previous = Some(ignored);
-                        }
-                        Ok(())
-                    })();
-                    if let Err(error) = result {
-                        eprintln!("Hit region update stopped: {error}");
-                        break;
-                    }
-                } else {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(16));
+        move || loop {
+            if app.state::<WindowState>().stop.load(Ordering::Acquire) {
+                break;
             }
+            let Some(window) = app.get_webview_window("main") else {
+                break;
+            };
+            let result = (|| -> Result<(), String> {
+                let (x, y) = cursor_position_in_main_window(&window)?;
+                let ignored = app
+                    .state::<WindowState>()
+                    .hit
+                    .read()
+                    .map_err(err)?
+                    .should_ignore_cursor(x, y);
+                let applied = app
+                    .state::<WindowState>()
+                    .cursor_ignored
+                    .load(Ordering::Acquire);
+                if applied != ignored {
+                    let sync = app.clone();
+                    app.run_on_main_thread(move || {
+                        if let Err(error) = sync_cursor_ignore(&sync) {
+                            eprintln!("Hit region update failed: {error}");
+                        }
+                    })
+                    .map_err(err)?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                eprintln!("Hit region update stopped: {error}");
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(16));
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PET: (f64, f64, f64, f64) = (0., 0., 200., 211.);
+    const PET_PADDING: (f64, f64, f64, f64) = (-24., -120., 272., 331.);
+    const ROOM_CAT: (f64, f64, f64, f64) = (208., 0., 200., 211.);
+    const ROOM_CAT_PADDING: (f64, f64, f64, f64) = (184., -120., 272., 331.);
+
+    fn region(rect: (f64, f64, f64, f64), member_id: Option<u64>) -> HitRegion {
+        HitRegion {
+            left: rect.0,
+            top: rect.1,
+            width: rect.2,
+            height: rect.3,
+            member_id,
+        }
+    }
+
+    fn update(
+        regions: Vec<HitRegion>,
+        input_regions: Vec<HitRegion>,
+        update_native_input: bool,
+    ) -> HitUpdate {
+        HitUpdate {
+            regions,
+            input_regions,
+            update_native_input,
+            window_passthrough: false,
+            chest_only_input: false,
+        }
+    }
+
+    fn rects(regions: &[HitRegion]) -> Vec<(f64, f64, f64, f64, Option<u64>)> {
+        regions
+            .iter()
+            .map(|r| (r.left, r.top, r.width, r.height, r.member_id))
+            .collect()
+    }
+
+    /// The own pet's controls inside their transparent dock padding, plus a room
+    /// cat spawned 8 px away whose padded visual region encloses its input region.
+    fn interactive_state() -> HitState {
+        let mut state = HitState::default();
+        state.apply(update(
+            vec![region(PET_PADDING, None), region(ROOM_CAT_PADDING, None)],
+            vec![region(PET, None), region(ROOM_CAT, Some(7))],
+            true,
+        ));
+        state
+    }
+
+    #[test]
+    fn room_members_resolve_inside_enclosing_visual_regions() {
+        let state = interactive_state();
+        assert_eq!(state.resolve_member(300., 100.), Some(7));
+        assert_eq!(state.resolve_member(228., 100.), Some(7));
+        assert_eq!(state.resolve_member(228., -50.), None);
+        assert_eq!(state.resolve_member(100., 100.), None);
+    }
+
+    #[test]
+    fn own_pet_input_regions_win_over_room_cats() {
+        let mut state = HitState::default();
+        state.apply(update(
+            vec![],
+            vec![region(PET, None), region((100., 0., 200., 211.), Some(7))],
+            true,
+        ));
+        assert_eq!(state.resolve_member(150., 100.), None);
+        assert_eq!(state.resolve_member(250., 100.), Some(7));
+        state.apply(update(
+            vec![],
+            vec![region((100., 0., 200., 211.), Some(7)), region(PET, None)],
+            true,
+        ));
+        assert_eq!(state.resolve_member(150., 100.), None);
+        assert_eq!(state.resolve_member(250., 100.), Some(7));
+    }
+
+    #[test]
+    fn topmost_room_cat_wins_overlaps() {
+        let mut state = HitState::default();
+        state.apply(update(
+            vec![],
+            vec![
+                region((0., 0., 100., 100.), Some(5)),
+                region((50., 0., 100., 100.), Some(7)),
+            ],
+            true,
+        ));
+        assert_eq!(state.resolve_member(75., 50.), Some(7));
+        assert_eq!(state.resolve_member(25., 50.), Some(5));
+        state.apply(update(
+            vec![],
+            vec![
+                region((50., 0., 100., 100.), Some(7)),
+                region((0., 0., 100., 100.), Some(5)),
+            ],
+            true,
+        ));
+        assert_eq!(state.resolve_member(75., 50.), Some(5));
+    }
+
+    #[test]
+    fn visual_regions_never_resolve_members() {
+        let mut state = interactive_state();
+        state.regions = vec![region((0., 0., 1000., 1000.), Some(99))];
+        assert_eq!(state.resolve_member(100., 100.), None);
+        assert_eq!(state.resolve_member(300., 100.), Some(7));
+        assert_eq!(state.resolve_member(700., 700.), None);
+    }
+
+    #[test]
+    fn member_resolution_stops_for_game_modes_and_monitor_switches() {
+        let mut state = interactive_state();
+        state.monitor_switch_ignore = true;
+        assert_eq!(state.resolve_member(300., 100.), None);
+        state.monitor_switch_ignore = false;
+        state.window_passthrough = true;
+        assert_eq!(state.resolve_member(300., 100.), None);
+        state.window_passthrough = false;
+        state.chest_only_input = true;
+        assert_eq!(state.resolve_member(300., 100.), None);
+        state.chest_only_input = false;
+        assert_eq!(state.resolve_member(300., 100.), Some(7));
+    }
+
+    #[test]
+    fn drag_updates_preserve_input_regions() {
+        let mut state = interactive_state();
+        state.apply(update(
+            vec![
+                region((50., 40., 272., 331.), None),
+                region(ROOM_CAT_PADDING, None),
+            ],
+            vec![],
+            false,
+        ));
+        assert_eq!(
+            rects(&state.input_regions),
+            vec![(0., 0., 200., 211., None), (208., 0., 200., 211., Some(7))]
+        );
+        assert_eq!(
+            rects(&state.regions),
+            vec![
+                (50., 40., 272., 331., None),
+                (184., -120., 272., 331., None)
+            ]
+        );
+        assert!(state.has_input_regions);
+        assert_eq!(state.resolve_member(100., 100.), None);
+        assert_eq!(state.resolve_member(300., 100.), Some(7));
+        assert!(!state.should_ignore_cursor(100., 100.));
+    }
+
+    #[test]
+    fn hit_update_reads_frontend_payload_and_defaults() {
+        let update: HitUpdate = serde_json::from_value(json!({
+            "regions": [{"left": 0, "top": 0, "width": 200, "height": 211, "memberId": 9}],
+            "inputRegions": [{"left": 208, "top": 0, "width": 200, "height": 211, "memberId": 7}],
+            "updateNativeInput": true,
+            "windowPassthrough": false,
+            "chestOnlyInput": true,
+            "nativeInput": true
+        }))
+        .unwrap();
+        assert!(update.update_native_input);
+        assert!(update.chest_only_input);
+        assert!(!update.window_passthrough);
+        assert_eq!(update.input_regions[0].member_id, Some(7));
+        assert_eq!(update.regions[0].member_id, Some(9));
+
+        let update: HitUpdate = serde_json::from_value(json!({"regions": []})).unwrap();
+        assert!(update.input_regions.is_empty());
+        assert!(!update.update_native_input);
+        assert!(!update.window_passthrough);
+        assert!(!update.chest_only_input);
+    }
+
+    #[test]
+    fn cursor_is_ignored_at_startup() {
+        assert!(HitState::default().should_ignore_cursor(100., 100.));
+    }
+
+    #[test]
+    fn cursor_captures_pet_and_room_cats_but_not_padding_or_desktop() {
+        let state = interactive_state();
+        assert!(!state.should_ignore_cursor(100., 100.));
+        assert!(!state.should_ignore_cursor(300., 100.));
+        assert!(!state.should_ignore_cursor(228., 100.));
+        assert!(state.should_ignore_cursor(100., -50.));
+        assert!(state.should_ignore_cursor(1000., 1000.));
+    }
+
+    #[test]
+    fn visual_regions_apply_only_before_input_regions_arrive() {
+        let mut state = HitState::default();
+        state.apply(update(vec![region(PET_PADDING, None)], vec![], false));
+        assert!(!state.should_ignore_cursor(100., -50.));
+        assert!(state.should_ignore_cursor(1000., 1000.));
+        state.apply(update(
+            vec![region(PET_PADDING, None)],
+            vec![region(PET, None)],
+            true,
+        ));
+        assert!(state.should_ignore_cursor(100., -50.));
+        assert!(!state.should_ignore_cursor(100., 100.));
+    }
+
+    #[test]
+    fn swallow_captures_the_cursor_until_released() {
+        let mut state = interactive_state();
+        state.swallow = true;
+        assert!(!state.should_ignore_cursor(1000., 1000.));
+        state.swallow = false;
+        assert!(state.should_ignore_cursor(1000., 1000.));
+    }
+
+    #[test]
+    fn monitor_switch_ignores_cursor_until_finished() {
+        let mut state = interactive_state();
+        state.monitor_switch_ignore = true;
+        state.swallow = true;
+        assert!(state.should_ignore_cursor(100., 100.));
+        state.swallow = false;
+        state.apply(update(
+            vec![region(PET_PADDING, None)],
+            vec![region(PET, None)],
+            true,
+        ));
+        assert!(state.should_ignore_cursor(100., 100.));
+        state.monitor_switch_ignore = false;
+        assert!(!state.should_ignore_cursor(100., 100.));
+    }
+
+    #[test]
+    fn chest_only_game_mode_captures_only_reward_buttons() {
+        let mut state = interactive_state();
+        let mut chest_only = update(
+            vec![region(PET_PADDING, None), region(ROOM_CAT_PADDING, None)],
+            vec![region((10., 160., 40., 40.), None)],
+            true,
+        );
+        chest_only.chest_only_input = true;
+        state.apply(chest_only);
+        assert!(!state.should_ignore_cursor(20., 170.));
+        assert!(state.should_ignore_cursor(100., 100.));
+        assert!(state.should_ignore_cursor(300., 100.));
+    }
+
+    #[test]
+    fn full_passthrough_game_mode_ignores_the_cursor_everywhere() {
+        let mut state = interactive_state();
+        // A toggle during a failed-sync retry keeps the previous input regions.
+        let mut passthrough = update(vec![], vec![], false);
+        passthrough.window_passthrough = true;
+        state.apply(passthrough);
+        assert!(state.should_ignore_cursor(100., 100.));
+        assert!(state.should_ignore_cursor(300., 100.));
+    }
+
+    #[test]
+    fn hidden_pet_leaves_visual_toast_click_through() {
+        let mut state = HitState::default();
+        state.apply(update(
+            vec![region((300., 100., 200., 60.), None)],
+            vec![],
+            false,
+        ));
+        assert!(!state.should_ignore_cursor(350., 120.));
+        state.apply(update(
+            vec![region((300., 100., 200., 60.), None)],
+            vec![],
+            true,
+        ));
+        assert!(state.should_ignore_cursor(350., 120.));
+    }
 }
