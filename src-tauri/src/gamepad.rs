@@ -3,7 +3,8 @@ use objc2::{rc::Retained, runtime::ProtocolObject, MainThreadMarker};
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue};
 use objc2_game_controller::{
     GCController, GCControllerButtonInput, GCControllerDidConnectNotification,
-    GCControllerDidDisconnectNotification, GCExtendedGamepad,
+    GCControllerDidDisconnectNotification, GCControllerDirectionPad, GCExtendedGamepad,
+    GCInputDualShockTouchpadButton,
 };
 use std::{
     cell::RefCell,
@@ -33,6 +34,7 @@ struct GamepadMonitor {
 struct Controller {
     _controller: Retained<GCController>,
     buttons: Vec<Retained<GCControllerButtonInput>>,
+    sticks: [Retained<GCControllerDirectionPad>; 2],
     active: Arc<AtomicBool>,
 }
 
@@ -49,6 +51,34 @@ impl PressState {
     }
 }
 
+const STICK_ACTIVATION_DISTANCE_SQUARED: f32 = 0.25 * 0.25;
+const STICK_RELEASE_DISTANCE_SQUARED: f32 = 0.15 * 0.15;
+
+struct StickState(AtomicBool);
+
+impl StickState {
+    fn new(x: f32, y: f32) -> Self {
+        Self(AtomicBool::new(
+            x * x + y * y >= STICK_ACTIVATION_DISTANCE_SQUARED,
+        ))
+    }
+
+    // Report movement separately from a new deflection so a return to center can
+    // suppress a false keyboard count without contributing a controller count.
+    fn update(&self, x: f32, y: f32) -> (bool, bool) {
+        let distance_squared = x * x + y * y;
+        if distance_squared >= STICK_ACTIVATION_DISTANCE_SQUARED {
+            let already_deflected = self.0.swap(true, Ordering::AcqRel);
+            (true, !already_deflected)
+        } else if distance_squared <= STICK_RELEASE_DISTANCE_SQUARED {
+            let was_deflected = self.0.swap(false, Ordering::AcqRel);
+            (was_deflected, false)
+        } else {
+            (self.0.load(Ordering::Acquire), false)
+        }
+    }
+}
+
 impl Drop for Controller {
     fn drop(&mut self) {
         self.active.store(false, Ordering::Release);
@@ -56,6 +86,9 @@ impl Drop for Controller {
             // The framework copied each block when installed. Removing the
             // handler releases it before we release the button/controller.
             unsafe { button.setPressedChangedHandler(std::ptr::null_mut()) };
+        }
+        for stick in &self.sticks {
+            unsafe { stick.setValueChangedHandler(std::ptr::null_mut()) };
         }
     }
 }
@@ -73,8 +106,6 @@ impl Drop for GamepadMonitor {
 }
 
 fn buttons(gamepad: &GCExtendedGamepad) -> Vec<Retained<GCControllerButtonInput>> {
-    // Match physical button presses: faces, D-pad, shoulders, triggers, stick
-    // clicks and menu/options. Thumbstick axis movement is not a click.
     let mut buttons = unsafe {
         let dpad = gamepad.dpad();
         vec![
@@ -97,15 +128,32 @@ fn buttons(gamepad: &GCExtendedGamepad) -> Vec<Retained<GCControllerButtonInput>
         buttons.extend(gamepad.buttonOptions());
         buttons.extend(gamepad.leftThumbstickButton());
         buttons.extend(gamepad.rightThumbstickButton());
+        // GameController uses this input name for both DualShock and DualSense.
+        if let Some(name) = GCInputDualShockTouchpadButton {
+            buttons.extend(gamepad.buttons().objectForKey(name));
+        }
     }
     let mut seen = BTreeSet::new();
     buttons.retain(|button| seen.insert(Retained::as_ptr(button) as usize));
     buttons
 }
 
+fn record_input(app: &AppHandle, pressed: bool) {
+    if let Some(monitor) = app.try_state::<crate::input::InputMonitor>() {
+        monitor.note_non_keyboard_input();
+    }
+    if pressed {
+        // The official consumer owns the game-mode/reporting gates.
+        if let Err(error) = app.emit("gamepad-button-press", ()) {
+            eprintln!("Game controller event delivery failed: {error}");
+        }
+    }
+}
+
 fn attach(controller: Retained<GCController>, app: &AppHandle) -> Option<Controller> {
     let gamepad = unsafe { controller.extendedGamepad() }?;
     let buttons = buttons(&gamepad);
+    let sticks = unsafe { [gamepad.leftThumbstick(), gamepad.rightThumbstick()] };
     let active = Arc::new(AtomicBool::new(true));
     for button in &buttons {
         // An already held button at startup/reconnect must be released before
@@ -115,23 +163,33 @@ fn attach(controller: Retained<GCController>, app: &AppHandle) -> Option<Control
         let app = app.clone();
         let handler = RcBlock::new(
             move |_: NonNull<GCControllerButtonInput>, _: f32, down: objc2::runtime::Bool| {
-                if let Some(monitor) = app.try_state::<crate::input::InputMonitor>() {
-                    monitor.note_non_keyboard_input();
-                }
-                if pressed.update(down.as_bool()) && active.load(Ordering::Acquire) {
-                    // The official 1.0.2 consumer owns the game-mode/reporting
-                    // gates. Keep this separate from keyboard and mouse streams.
-                    if let Err(error) = app.emit("gamepad-button-press", ()) {
-                        eprintln!("Game controller event delivery failed: {error}");
-                    }
+                if active.load(Ordering::Acquire) {
+                    record_input(&app, pressed.update(down.as_bool()));
                 }
             },
         );
         unsafe { button.setPressedChangedHandler(RcBlock::as_ptr(&handler)) };
     }
+    for stick in &sticks {
+        let state = unsafe { StickState::new(stick.xAxis().value(), stick.yAxis().value()) };
+        let active = active.clone();
+        let app = app.clone();
+        let handler = RcBlock::new(
+            move |_: NonNull<GCControllerDirectionPad>, x: f32, y: f32| {
+                if active.load(Ordering::Acquire) {
+                    let (moved, pressed) = state.update(x, y);
+                    if moved {
+                        record_input(&app, pressed);
+                    }
+                }
+            },
+        );
+        unsafe { stick.setValueChangedHandler(RcBlock::as_ptr(&handler)) };
+    }
     Some(Controller {
         _controller: controller,
         buttons,
+        sticks,
         active,
     })
 }
@@ -251,5 +309,28 @@ mod tests {
         assert!(!a.update(true));
         assert!(!b.update(false));
         assert!(b.update(true));
+    }
+
+    #[test]
+    fn stick_counts_once_until_recentering_and_ignores_drift() {
+        let stick = StickState::new(0.0, 0.0);
+        assert_eq!(stick.update(0.10, 0.0), (false, false));
+        assert_eq!(stick.update(0.20, 0.0), (false, false));
+        assert_eq!(stick.update(0.20, 0.20), (true, true));
+        assert_eq!(stick.update(0.20, 0.0), (true, false));
+        assert_eq!(stick.update(0.30, 0.0), (true, false));
+        assert_eq!(stick.update(0.10, 0.0), (true, false));
+        assert_eq!(stick.update(0.05, 0.0), (false, false));
+        assert_eq!(stick.update(-0.30, 0.0), (true, true));
+    }
+
+    #[test]
+    fn sticks_have_independent_edges_and_ignore_initial_deflection() {
+        let held = StickState::new(0.8, 0.0);
+        let centered = StickState::new(0.0, 0.0);
+        assert_eq!(held.update(0.9, 0.0), (true, false));
+        assert_eq!(centered.update(0.0, -0.8), (true, true));
+        assert_eq!(held.update(0.0, 0.0), (true, false));
+        assert_eq!(held.update(0.8, 0.0), (true, true));
     }
 }
