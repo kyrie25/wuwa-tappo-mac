@@ -9,10 +9,11 @@ use objc2_game_controller::{
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
+    f32::consts::FRAC_1_SQRT_2,
     ptr::NonNull,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
 };
 use tauri::{AppHandle, Emitter, Manager};
@@ -54,28 +55,37 @@ impl PressState {
 const STICK_ACTIVATION_DISTANCE_SQUARED: f32 = 0.25 * 0.25;
 const STICK_RELEASE_DISTANCE_SQUARED: f32 = 0.15 * 0.15;
 
-struct StickState(AtomicBool);
+struct StickState(Mutex<Option<(f32, f32)>>);
 
 impl StickState {
     fn new(x: f32, y: f32) -> Self {
-        Self(AtomicBool::new(
-            x * x + y * y >= STICK_ACTIVATION_DISTANCE_SQUARED,
-        ))
+        let state = Self(Mutex::new(None));
+        state.update(x, y);
+        state
     }
 
     // Report movement separately from a new deflection so a return to center can
     // suppress a false keyboard count without contributing a controller count.
     fn update(&self, x: f32, y: f32) -> (bool, bool) {
         let distance_squared = x * x + y * y;
-        if distance_squared >= STICK_ACTIVATION_DISTANCE_SQUARED {
-            let already_deflected = self.0.swap(true, Ordering::AcqRel);
-            (true, !already_deflected)
-        } else if distance_squared <= STICK_RELEASE_DISTANCE_SQUARED {
-            let was_deflected = self.0.swap(false, Ordering::AcqRel);
-            (was_deflected, false)
-        } else {
-            (self.0.load(Ordering::Acquire), false)
+        let mut last_direction = self.0.lock().unwrap();
+        if distance_squared <= STICK_RELEASE_DISTANCE_SQUARED {
+            return (last_direction.take().is_some(), false);
         }
+        if distance_squared < STICK_ACTIVATION_DISTANCE_SQUARED {
+            return (last_direction.is_some(), false);
+        }
+
+        let distance = distance_squared.sqrt();
+        let direction = (x / distance, y / distance);
+        // Count a turn of about 45 degrees from the last registered direction.
+        let new_input = last_direction.is_none_or(|(last_x, last_y)| {
+            last_x * direction.0 + last_y * direction.1 <= FRAC_1_SQRT_2
+        });
+        if new_input {
+            *last_direction = Some(direction);
+        }
+        (true, new_input)
     }
 }
 
@@ -175,8 +185,12 @@ fn attach(controller: Retained<GCController>, app: &AppHandle) -> Option<Control
         let active = active.clone();
         let app = app.clone();
         let handler = RcBlock::new(
-            move |_: NonNull<GCControllerDirectionPad>, x: f32, y: f32| {
+            move |stick: NonNull<GCControllerDirectionPad>, _: f32, _: f32| {
                 if active.load(Ordering::Acquire) {
+                    // The framework can notify once per changed axis. Read the
+                    // current pair together to use the latest complete position.
+                    let stick = unsafe { stick.as_ref() };
+                    let (x, y) = unsafe { (stick.xAxis().value(), stick.yAxis().value()) };
                     let (moved, pressed) = state.update(x, y);
                     if moved {
                         record_input(&app, pressed);
@@ -312,16 +326,28 @@ mod tests {
     }
 
     #[test]
-    fn stick_counts_once_until_recentering_and_ignores_drift() {
+    fn stick_filters_drift_and_rearms_after_recentering() {
         let stick = StickState::new(0.0, 0.0);
         assert_eq!(stick.update(0.10, 0.0), (false, false));
         assert_eq!(stick.update(0.20, 0.0), (false, false));
         assert_eq!(stick.update(0.20, 0.20), (true, true));
         assert_eq!(stick.update(0.20, 0.0), (true, false));
-        assert_eq!(stick.update(0.30, 0.0), (true, false));
+        assert_eq!(stick.update(0.30, 0.30), (true, false));
         assert_eq!(stick.update(0.10, 0.0), (true, false));
         assert_eq!(stick.update(0.05, 0.0), (false, false));
         assert_eq!(stick.update(-0.30, 0.0), (true, true));
+    }
+
+    #[test]
+    fn stick_counts_turns_without_recentering() {
+        let stick = StickState::new(0.0, 0.0);
+        assert_eq!(stick.update(0.8, 0.0), (true, true));
+        assert_eq!(stick.update(0.8, 0.05), (true, false));
+        assert_eq!(stick.update(0.8, 0.4), (true, false));
+        assert_eq!(stick.update(0.8, 0.8), (true, true));
+        assert_eq!(stick.update(0.0, 0.8), (true, true));
+        assert_eq!(stick.update(0.0, -0.8), (true, true));
+        assert_eq!(stick.update(0.0, -0.8), (true, false));
     }
 
     #[test]
@@ -330,6 +356,7 @@ mod tests {
         let centered = StickState::new(0.0, 0.0);
         assert_eq!(held.update(0.9, 0.0), (true, false));
         assert_eq!(centered.update(0.0, -0.8), (true, true));
+        assert_eq!(held.update(0.0, 0.8), (true, true));
         assert_eq!(held.update(0.0, 0.0), (true, false));
         assert_eq!(held.update(0.8, 0.0), (true, true));
     }
