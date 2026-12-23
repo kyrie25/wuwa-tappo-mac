@@ -2,7 +2,9 @@
 
 This guide is for developers. For installation, login and updates, use the [user guide](USER_GUIDE.md).
 
-GitHub Actions starts CN jobs on macOS 26 ARM64 and Global jobs on macOS 15 ARM64 for native tests, app builds and packaging. Reruns use the opposite image for each region. If GitHub cannot assign a runner, choose **Re-run failed jobs** to try the other image. Both images can experience ARM64 capacity shortages. Sync version checks and release preparation/publication run on Ubuntu; Sync starts Mac jobs only for eligible changed regions. The latest build runner does not raise the app's macOS 13 minimum requirement. Cargo caches are separated by runner OS version.
+CN and Global use the same GitHub-hosted ARM64 runner order for CI, Release and Sync. The first attempt uses `macos-latest`, the second uses `macos-15`, and subsequent attempts use `macos-26`. GitHub currently maps `macos-latest` to 26. GitHub picks the label before queueing and can run out of capacity on both images.
+
+If the only failures are confirmed hosted Mac runner assignment timeouts, the retry workflow requests up to two failed-job reruns. Build and test failures require review. Sync version checks and release preparation/publication run on Ubuntu. Sync starts Mac jobs only for eligible changed regions. The deployment target stays at macOS 13. Cargo caches are separated by runner OS version.
 
 ## Prerequisites
 

@@ -1,0 +1,43 @@
+name: Retry unavailable macOS runners
+
+on:
+  workflow_run:
+    workflows: [CI, Release, Sync official regions]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  retry:
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Retry only failures caused by unassigned hosted runners
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          run="$repo/actions/runs/$RUN_ID"
+          jobs=$(gh api "$run/attempts/$ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs | map(select(.conclusion != "success" and .conclusion != "skipped"))')
+          # GitHub marks the unassigned job cancelled but the workflow failed.
+          jq -e 'length > 0 and all(.[];
+            (.conclusion == "cancelled" or .conclusion == "failure") and
+            (.runner_id // 0) == 0 and (.steps | length) == 0 and
+            any(.labels[]; . == "macos-latest" or . == "macos-15" or . == "macos-26")
+          )' <<< "$jobs" >/dev/null || exit 0
+          for job in $(jq -r '.[].id' <<< "$jobs"); do
+            annotations=$(gh api "$repo/check-runs/$job/annotations")
+            jq -e 'any(.[]; .message | startswith("The job was not acquired by Runner of type hosted"))' \
+              <<< "$annotations" >/dev/null || exit 0
+          done
+          # A maintainer may already have retried this run.
+          current=$(gh api "$run" --jq 'select(.conclusion == "failure") | .run_attempt')
+          if [[ "$current" == "$ATTEMPT" ]]; then
+            gh api --method POST "$run/rerun-failed-jobs"
+          fi

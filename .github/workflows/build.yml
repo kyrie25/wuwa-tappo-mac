@@ -24,8 +24,8 @@ permissions:
 jobs:
   build:
     name: ${{ matrix.region }}
-    # Start CN on 26 and Global on 15. Swap images on reruns.
-    runs-on: ${{ (matrix.region == 'cn') == (github.run_attempt == '1') && 'macos-26' || 'macos-15' }}
+    # Keep 15 between latest and 26 while latest aliases 26.
+    runs-on: ${{ github.run_attempt == '1' && 'macos-latest' || github.run_attempt == '2' && 'macos-15' || 'macos-26' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
