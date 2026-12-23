@@ -24,7 +24,8 @@ permissions:
 jobs:
   build:
     name: ${{ matrix.region }}
-    runs-on: macos-26
+    # Start CN on 26 and Global on 15. Swap images on reruns.
+    runs-on: ${{ (matrix.region == 'cn') == (github.run_attempt == '1') && 'macos-26' || 'macos-15' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -73,8 +74,10 @@ jobs:
           path: ${{ steps.installer.outputs.path }}
           key: ${{ steps.installer.outputs.key }}
       - name: Install build tools
+        id: tools
         run: |
           test "$(uname -m)" = arm64
+          echo "macos=macos-$(sw_vers -productVersion | cut -d. -f1)" >> "$GITHUB_OUTPUT"
           rustup toolchain install 1.97.1 --profile minimal
           rustup default 1.97.1
           brew install sevenzip
@@ -85,7 +88,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             src-tauri/target
-          key: macos-26-arm64-${{ matrix.region }}-rust-1.97.1-${{ hashFiles('src-tauri/Cargo.lock') }}
+          key: ${{ steps.tools.outputs.macos }}-arm64-${{ matrix.region }}-rust-1.97.1-${{ hashFiles('src-tauri/Cargo.lock') }}
       - run: npm ci
       - name: Prepare verified regional resources and native build inputs
         id: prepare
