@@ -2,10 +2,16 @@ use crate::{
     geometry::{work_area_insets, HitRegion},
     session::SessionStore,
 };
+use block2::RcBlock;
+use objc2::{rc::Retained, runtime::ProtocolObject, MainThreadMarker};
+use objc2_app_kit::NSApplicationDidBecomeActiveNotification;
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
+    ptr::NonNull,
     sync::{
         atomic::{AtomicBool, Ordering},
         Mutex, RwLock,
@@ -68,6 +74,8 @@ pub struct WindowState {
     /// Click-through state last applied to the main window. Only the main thread
     /// writes it; the cursor poll reads it to skip redundant syncs.
     cursor_ignored: AtomicBool,
+    /// Desired Dock-hidden state from `set_main_skip_taskbar` / `ensure_main_taskbar_icon`.
+    skip_taskbar: AtomicBool,
     update: Mutex<Value>,
     maintenance: Mutex<Option<Value>>,
     panel_collapsed: Mutex<bool>,
@@ -456,6 +464,110 @@ fn close(app: &AppHandle, label: &str) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
+struct DockActivationObserver {
+    center: Retained<NSNotificationCenter>,
+    observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+}
+
+impl Drop for DockActivationObserver {
+    fn drop(&mut self) {
+        unsafe { self.center.removeObserver(self.observer.as_ref()) };
+    }
+}
+
+thread_local! {
+    static DOCK_OBSERVER: RefCell<Option<DockActivationObserver>> = const { RefCell::new(None) };
+}
+
+fn install_dock_activation_observer(app: &AppHandle) -> Result<(), String> {
+    MainThreadMarker::new().ok_or("Dock observer must start on the main thread")?;
+    if DOCK_OBSERVER.with(|slot| slot.borrow().is_some()) {
+        return Ok(());
+    }
+    let center = NSNotificationCenter::defaultCenter();
+    let handle = app.clone();
+    let handler = RcBlock::new(move |_: NonNull<NSNotification>| {
+        reapply_hidden_dock(&handle);
+    });
+    let observer = unsafe {
+        center.addObserverForName_object_queue_usingBlock(
+            Some(NSApplicationDidBecomeActiveNotification),
+            None,
+            Some(&NSOperationQueue::mainQueue()),
+            &handler,
+        )
+    };
+    DOCK_OBSERVER.with(|slot| {
+        *slot.borrow_mut() = Some(DockActivationObserver { center, observer });
+    });
+    Ok(())
+}
+
+pub fn shutdown() {
+    if MainThreadMarker::new().is_some() {
+        DOCK_OBSERVER.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
+}
+
+fn activation_policy_for_skip_taskbar(skip: bool) -> tauri::ActivationPolicy {
+    if skip {
+        tauri::ActivationPolicy::Accessory
+    } else {
+        tauri::ActivationPolicy::Regular
+    }
+}
+
+fn ns_activation_policy_for_skip_taskbar(skip: bool) -> objc2_app_kit::NSApplicationActivationPolicy {
+    if skip {
+        objc2_app_kit::NSApplicationActivationPolicy::Accessory
+    } else {
+        objc2_app_kit::NSApplicationActivationPolicy::Regular
+    }
+}
+
+fn dock_policy_needs_sync(
+    current: objc2_app_kit::NSApplicationActivationPolicy,
+    skip: bool,
+) -> bool {
+    current != ns_activation_policy_for_skip_taskbar(skip)
+}
+
+/// Synchronizes macOS's `NSApplication` activation policy with `WindowState::skip_taskbar`.
+/// Uses `ActivationPolicy::Accessory` / `Regular` instead of Tao's `set_dock_visibility`
+/// (which calls deprecated `TransformProcessType` and silently drops hides within 1 s of a show).
+/// Must run on the main thread.
+pub fn sync_dock_visibility(app: &AppHandle) -> Result<(), String> {
+    let mtm = objc2::MainThreadMarker::new()
+        .ok_or("Dock visibility must be updated on the main thread")?;
+    let skip = app.state::<WindowState>().skip_taskbar.load(Ordering::Acquire);
+    let current = objc2_app_kit::NSApplication::sharedApplication(mtm).activationPolicy();
+    if dock_policy_needs_sync(current, skip) {
+        app.set_activation_policy(activation_policy_for_skip_taskbar(skip))
+            .map_err(err)?;
+    }
+    Ok(())
+}
+
+/// Re-applies `ActivationPolicy::Accessory` when macOS LaunchServices promotes a
+/// Dock-hidden app back to `Foreground` (e.g., on OAuth URL callback or Spotlight/Finder reopen).
+pub fn reapply_hidden_dock(app: &AppHandle) {
+    if !app.state::<WindowState>().skip_taskbar.load(Ordering::Acquire) {
+        return;
+    }
+    if let Err(error) = sync_dock_visibility(app) {
+        eprintln!("Could not restore hidden Dock state: {error}");
+    }
+}
+
+fn apply_dock_visibility(app: &AppHandle, skip: bool) -> Result<(), String> {
+    app.state::<WindowState>()
+        .skip_taskbar
+        .store(skip, Ordering::Release);
+    sync_dock_visibility(app)
+}
+
 /// Applies the main window's click-through state. Only the main thread calls
 /// this, with no hit-state lock held across the window call; the cursor poll only
 /// schedules `sync_cursor_ignore`, so the window and `cursor_ignored` never drift.
@@ -753,12 +865,12 @@ pub fn dispatch(
             main_window(app)?.set_cursor_icon(cursor).map_err(err)?;
         }
         "ensure_main_taskbar_icon" => {
-            app.set_dock_visibility(true).map_err(err)?;
+            apply_dock_visibility(app, false)?;
             main_window(app)?.set_skip_taskbar(false).map_err(err)?;
         }
         "set_main_skip_taskbar" => {
             let skip = args.get("skip").and_then(Value::as_bool).ok_or("Missing skip state")?;
-            app.set_dock_visibility(!skip).map_err(err)?;
+            apply_dock_visibility(app, skip)?;
             main_window(app)?.set_skip_taskbar(skip).map_err(err)?;
         }
         "show_toast_overlay" => {
@@ -798,6 +910,7 @@ pub fn dispatch(
 }
 
 pub fn setup(app: &AppHandle) -> Result<(), String> {
+    install_dock_activation_observer(app)?;
     let w = build_window(app, "main", "/", (900., 650.), false)?;
     fullscreen_shell(app)?;
     refresh_geometry(app, "main")?;
@@ -1168,5 +1281,46 @@ mod tests {
             true,
         ));
         assert!(state.should_ignore_cursor(350., 120.));
+    }
+
+    #[test]
+    fn dock_policy_maps_skip_taskbar_and_detects_launchservices_drift() {
+        use objc2_app_kit::NSApplicationActivationPolicy;
+
+        assert!(!WindowState::default().skip_taskbar.load(Ordering::Acquire));
+        assert!(matches!(
+            activation_policy_for_skip_taskbar(false),
+            tauri::ActivationPolicy::Regular
+        ));
+        assert!(matches!(
+            activation_policy_for_skip_taskbar(true),
+            tauri::ActivationPolicy::Accessory
+        ));
+        assert!(!dock_policy_needs_sync(
+            NSApplicationActivationPolicy::Regular,
+            false
+        ));
+        assert!(!dock_policy_needs_sync(
+            NSApplicationActivationPolicy::Accessory,
+            true
+        ));
+        // Showing or hiding the Dock icon requires an update.
+        assert!(dock_policy_needs_sync(
+            NSApplicationActivationPolicy::Regular,
+            true
+        ));
+        assert!(dock_policy_needs_sync(
+            NSApplicationActivationPolicy::Accessory,
+            false
+        ));
+        // Unexpected policies (e.g. Prohibited) are reconciled back to the desired state.
+        assert!(dock_policy_needs_sync(
+            NSApplicationActivationPolicy::Prohibited,
+            false
+        ));
+        assert!(dock_policy_needs_sync(
+            NSApplicationActivationPolicy::Prohibited,
+            true
+        ));
     }
 }

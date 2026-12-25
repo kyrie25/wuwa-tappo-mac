@@ -294,6 +294,9 @@ pub fn run() {
         .manage(region)
         .manage(updater::UpdaterState::default())
         .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Focused(true)) {
+                windows::reapply_hidden_dock(window.app_handle());
+            }
             if matches!(event, tauri::WindowEvent::Destroyed) && matches!(window.label(), "panel" | "main") {
                 let app = window.app_handle().clone();
                 let label = window.label().to_owned();
@@ -367,20 +370,27 @@ pub fn run() {
         }
     };
     app.run(|app, event| {
-        if let tauri::RunEvent::Exit = event {
-            if let Err(error) = gamepad::stop() {
-                eprintln!("Game controller shutdown failed: {error}");
+        match event {
+            tauri::RunEvent::Opened { .. } | tauri::RunEvent::Reopen { .. } => {
+                windows::reapply_hidden_dock(app);
             }
-            socket::shutdown(app);
-            if let Some(monitor) = app.try_state::<system::SystemMonitor>() {
-                if let Err(error) = monitor.stop() {
-                    eprintln!("Network monitor shutdown failed: {error}");
+            tauri::RunEvent::Exit => {
+                windows::shutdown();
+                if let Err(error) = gamepad::stop() {
+                    eprintln!("Game controller shutdown failed: {error}");
                 }
+                socket::shutdown(app);
+                if let Some(monitor) = app.try_state::<system::SystemMonitor>() {
+                    if let Err(error) = monitor.stop() {
+                        eprintln!("Network monitor shutdown failed: {error}");
+                    }
+                }
+                if let Err(error) = app.state::<input::InputMonitor>().stop() {
+                    eprintln!("Input shutdown failed: {error}");
+                }
+                fonts::shutdown(app);
             }
-            if let Err(error) = app.state::<input::InputMonitor>().stop() {
-                eprintln!("Input shutdown failed: {error}");
-            }
-            fonts::shutdown(app);
+            _ => {}
         }
     });
 }
