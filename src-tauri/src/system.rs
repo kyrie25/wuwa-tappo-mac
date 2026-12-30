@@ -109,6 +109,10 @@ extern "C" {
     static kCFRunLoopCommonModes: *mut c_void;
 }
 
+extern "C" {
+    fn CC_SHA256(data: *const c_void, len: u32, md: *mut u8) -> *mut u8;
+}
+
 struct RouteCallback {
     app: AppHandle,
     family: usize,
@@ -409,6 +413,114 @@ pub(crate) fn system_version() -> Result<String, String> {
     output("/usr/bin/sw_vers", &["-productVersion"])
 }
 
+fn sha256_bytes(input: &[u8]) -> [u8; 32] {
+    let mut digest = [0u8; 32];
+    unsafe {
+        CC_SHA256(
+            input.as_ptr().cast(),
+            u32::try_from(input.len()).expect("SHA-256 input fits u32"),
+            digest.as_mut_ptr(),
+        );
+    }
+    digest
+}
+
+fn parse_platform_uuid(ioreg_output: &str) -> Option<String> {
+    for line in ioreg_output.lines() {
+        let Some((_, rest)) = line.split_once("\"IOPlatformUUID\"") else {
+            continue;
+        };
+        let Some((_, value)) = rest.split_once('=') else {
+            continue;
+        };
+        let trimmed = value.trim().trim_matches('"').trim();
+        if !trimmed.is_empty()
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+fn derive_login_device_id(identifier: &str, hardware_uuid: &str) -> String {
+    let input = format!("wuwatappo-mac-login-device-v1:{identifier}:{hardware_uuid}");
+    let digest = sha256_bytes(input.as_bytes());
+    let mut hex = String::with_capacity(32);
+    for byte in &digest[..16] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn sanitize_device_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "Mac".into();
+    }
+    trimmed.chars().take(32).collect()
+}
+
+fn load_or_create_fallback_device_id(directory: &Path) -> Result<String, String> {
+    let path = directory.join("device-id");
+    if let Ok(existing) = fs::read_to_string(&path) {
+        let trimmed = existing.trim();
+        if trimmed.len() == 32
+            && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+            && trimmed != "legacy"
+        {
+            return Ok(trimmed.to_ascii_lowercase());
+        }
+    }
+    let mut entropy = [0u8; 32];
+    let mut file = fs::File::open("/dev/urandom").map_err(|e| e.to_string())?;
+    std::io::Read::read_exact(&mut file, &mut entropy).map_err(|e| e.to_string())?;
+    let digest = sha256_bytes(&entropy);
+    let mut hex = String::with_capacity(32);
+    for byte in &digest[..16] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    fs::create_dir_all(directory).map_err(|e| e.to_string())?;
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(&path)
+        .and_then(|mut out| out.write_all(format!("{hex}\n").as_bytes()))
+        .map_err(|e| e.to_string())?;
+    Ok(hex)
+}
+
+fn login_device(app: &AppHandle) -> Result<Value, String> {
+    let identifier = &app.config().identifier;
+    let device_id = match output("/usr/sbin/ioreg", &["-rd1", "-c", "IOPlatformExpertDevice"])
+        .ok()
+        .and_then(|raw| parse_platform_uuid(&raw))
+    {
+        Some(uuid) => derive_login_device_id(identifier, &uuid),
+        None => {
+            let directory = app.path().app_data_dir().map_err(|e| e.to_string())?;
+            load_or_create_fallback_device_id(&directory)?
+        }
+    };
+    let raw_name = output("/usr/sbin/scutil", &["--get", "ComputerName"])
+        .or_else(|_| output("/usr/sbin/scutil", &["--get", "LocalHostName"]))
+        .or_else(|_| output("/bin/hostname", &["-s"]))
+        .unwrap_or_else(|_| "Mac".into());
+    Ok(json!({
+        "device_id": device_id,
+        "device_name": sanitize_device_name(&raw_name),
+    }))
+}
+
 fn optional_number(result: Result<String, String>) -> Value {
     match result.and_then(|v| v.parse::<u64>().map_err(|e| e.to_string())) {
         Ok(value) => json!(value),
@@ -623,6 +735,14 @@ pub fn dispatch(app: &AppHandle, command: &str, args: &Value) -> Option<Result<V
             system_version().map(|version| json!({ "os": "macOS", "osVersion": version }))
         }
         "get_boot_diagnostics" => Ok(boot_diagnostics(app)),
+        "get_login_device" => login_device(app),
+        "register_overseas_login_protocol" => {
+            if Region::from_app(app) == Region::Global {
+                Ok(Value::Null)
+            } else {
+                Err("Overseas login protocol requires the Global edition".into())
+            }
+        }
         "run_network_diagnostics" => run_network_diagnostics(app, args),
         "write_app_log" => {
             let level = args.get("level").and_then(Value::as_str);
@@ -822,6 +942,47 @@ mod tests {
                 0o600
             );
         }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn login_device_identity_is_stable_private_and_region_isolated() {
+        let sample = r#"
+          +-o Root  <class IORegistryEntry>
+            "IOPlatformUUID" = "EA0F9408-599E-57DE-B96B-2BB619126C70"
+        "#;
+        let uuid = parse_platform_uuid(sample).unwrap();
+        assert_eq!(uuid, "EA0F9408-599E-57DE-B96B-2BB619126C70");
+        assert_eq!(parse_platform_uuid("\"IOPlatformUUID\" = \"\""), None);
+        let cn = derive_login_device_id("io.github.kyrie25.wuwatappo.cn.mac", &uuid);
+        let global = derive_login_device_id("io.github.kyrie25.wuwatappo.global.mac", &uuid);
+        assert_eq!(cn.len(), 32);
+        assert_eq!(global.len(), 32);
+        assert_ne!(cn, global);
+        assert_ne!(cn, "legacy");
+        assert!(!cn.contains("ea0f9408"));
+        assert!(cn.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(
+            cn,
+            derive_login_device_id("io.github.kyrie25.wuwatappo.cn.mac", &uuid)
+        );
+        assert_eq!(sanitize_device_name("   "), "Mac");
+        assert_eq!(sanitize_device_name("  My MacBook Air  "), "My MacBook Air");
+        let long = "a".repeat(40);
+        assert_eq!(sanitize_device_name(&long).chars().count(), 32);
+        let directory = std::env::temp_dir().join(format!(
+            "wuwatappo-device-id-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let first = load_or_create_fallback_device_id(&directory).unwrap();
+        let second = load_or_create_fallback_device_id(&directory).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 32);
+        assert!(first.bytes().all(|b| b.is_ascii_hexdigit()));
         fs::remove_dir_all(directory).unwrap();
     }
 

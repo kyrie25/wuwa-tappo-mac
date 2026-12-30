@@ -165,6 +165,8 @@ const SYSTEM_COMMANDS: &[&str] = &[
     "write_app_log",
     "get_track_os_info",
     "get_boot_diagnostics",
+    "get_login_device",
+    "register_overseas_login_protocol",
     "run_network_diagnostics",
     "check_app_update",
     "get_mac_build_info",

@@ -56,29 +56,27 @@ test('upstream native shortcut consumer dispatches only its requested action and
   const source = view.source.slice(node.start, node.end);
   const guard = node.body.body[0];
   const blockedName = guard.test.argument.callee.name;
-  const [auto, pointer, other] = guard.consequent.body;
-  const [top] = auto.test.expressions;
+  const [toggleBranch, other] = guard.consequent.body;
+  const settingsGetter = toggleBranch.consequent.body[0].declarations[0].init.argument.object.callee.name;
+  const toggleDispatch = toggleBranch.consequent.body[1].expression;
+  const deferredFlag = toggleDispatch.test.left.object.name;
+  const deferredCheck = toggleDispatch.test.right.callee.name;
+  const applySetting = toggleDispatch.alternate.callee.name;
+  const [togglePetBranch, gameModeBranch, switchScreenBranch] = other.expression.expressions;
   for (const blocked of [false, true]) for (const action of [...actions, 'unknown']) {
-    const calls = [], environment = { [blockedName]: () => blocked };
-    environment[top.right.callee.name] = () => calls.push(top.left.right.value);
-    for (const branch of other.expression.expressions) {
-      const name = branch.left.left.right.value;
-      environment[branch.left.right.callee.name] = () => true;
-      environment[branch.right.callee.name] = () => calls.push(name);
-    }
-    for (const branch of [auto, pointer]) {
-      const [setting, effects] = branch.consequent.body;
-      const currentValue = setting.declarations[0].init.argument;
-      const name = currentValue.property.name;
-      environment[currentValue.object.callee.name] = () => ({ [action]: false });
-      const [save, update, notify] = effects.expression.expressions;
-      environment[save.callee.name] = patch => assert.deepEqual({ ...patch }, { [action]: true });
-      if (update.type === 'AssignmentExpression') environment[update.left.object.name] = { value: false };
-      environment[notify.callee.name] = enabled => {
+    const calls = [], environment = {
+      [blockedName]: () => blocked,
+      [settingsGetter]: () => ({ [action]: false }),
+      [deferredFlag]: { value: false },
+      [deferredCheck]: () => false,
+      [applySetting]: (name, enabled) => {
         assert.equal(enabled, true);
         calls.push(name);
-      };
-    }
+      },
+      [togglePetBranch.right.callee.name]: () => calls.push('togglePet'),
+      [gameModeBranch.right.callee.name]: () => calls.push('gameMode'),
+      [switchScreenBranch.right.alternate.callee.name]: () => calls.push('switchScreen'),
+    };
     const handler = vm.runInNewContext(source + ';' + node.id.name, environment);
     handler(action);
     assert.deepEqual(calls, !blocked && action !== 'unknown' ? [action] : []);

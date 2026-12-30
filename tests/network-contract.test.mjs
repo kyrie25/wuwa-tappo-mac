@@ -85,9 +85,45 @@ test('selected regional network contract matches the locked official frontend', 
   assert.equal(contract.updater.indexPath, `/app/json-host/${profile.updaterHostFile}`);
   const result = await verifySourceContract();
   assert.equal(result.region, profile.region);
-  assert.equal(result.businessEndpoints, 25);
+  assert.equal(result.businessEndpoints, 30);
   assert.equal(result.browserOAuthRequired, profile.region === 'GLOBAL');
   assert.equal(result.tauriHttpPluginUsed, false);
+});
+
+test('actual device management helpers send trimmed device fields and removal auth headers', async () => {
+  const main = await readFile(path.join(assets, contract.source.main), 'utf8');
+  const tree = parse(main, { sourceType: 'module', ecmaVersion: 'latest' });
+  const names = ['deviceField', 'getLoginDevice', 'activateDevice', 'updateCurrentDevice', 'removeDeviceDuringLogin', 'removeAccountDevice', 'getDeviceList'];
+  const declarations = tree.body
+    .filter(node => node.type === 'FunctionDeclaration' && names.includes(node.id.name))
+    .map(node => main.slice(node.start, node.end));
+  assert.equal(declarations.length, names.length);
+  const requests = [];
+  const api = vm.runInNewContext(`${declarations.join('\n')};({getLoginDevice,activateDevice,updateCurrentDevice,removeDeviceDuringLogin,removeAccountDevice,getDeviceList})`, {
+    isTauri: () => true,
+    invoke: async command => command === 'get_login_device' ? { device_id: '  0123456789abcdef0123456789abcdef999  ', device_name: '  MacBook Air  ' } : null,
+    invoke$1: async command => command === 'get_login_device' ? { device_id: '  0123456789abcdef0123456789abcdef999  ', device_name: '  MacBook Air  ' } : null,
+    jsonpClient: {
+      get: (endpoint, body, options) => { requests.push({ method: 'GET', endpoint, body, options }); return { ok: true }; },
+      post: (endpoint, body, options) => { requests.push({ method: 'POST', endpoint, body, options }); return { ok: true }; },
+    },
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(await api.getLoginDevice())), {
+    device_id: '0123456789abcdef0123456789abcdef',
+    device_name: 'MacBook Air',
+  });
+  api.activateDevice('tok-1');
+  api.updateCurrentDevice({ device_id: 'dev-1', device_name: 'Mac' }, 'tok-1');
+  api.removeDeviceDuringLogin('dev-2', 'ticket-1');
+  api.removeAccountDevice('dev-3', 'tok-1');
+  api.getDeviceList('tok-1');
+  assert.deepEqual(JSON.parse(JSON.stringify(requests)), [
+    { method: 'POST', endpoint: 'api/frontend/user/devices/activate', body: {}, options: { expectedInfoToken: 'tok-1', silentBusinessCode: 12004 } },
+    { method: 'POST', endpoint: 'api/frontend/user/devices/update', body: { device_id: 'dev-1', device_name: 'Mac' }, options: { expectedInfoToken: 'tok-1' } },
+    { method: 'POST', endpoint: 'api/frontend/user/devices/remove', body: { device_id: 'dev-2' }, options: { deviceRemovalTicket: 'ticket-1' } },
+    { method: 'POST', endpoint: 'api/frontend/user/devices/remove', body: { device_id: 'dev-3' }, options: { expectedInfoToken: 'tok-1' } },
+    { method: 'GET', endpoint: 'api/frontend/user/devices', options: { expectedInfoToken: 'tok-1' } },
+  ]);
 });
 
 test('actual preset update sends the existing preset ID and full appearance to the regional PUT endpoint', async () => {

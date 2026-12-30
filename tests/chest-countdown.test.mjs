@@ -11,7 +11,7 @@ const original = findSource(source => source.includes('[main] window layout duri
 const prepared = await readFile(path.join(root, profile.preparedDir, 'assets', original.name), 'utf8');
 
 function countdown(source = prepared) {
-  const names = new Set(['Sy', 'Us', 'ur', 'Fo', 'va', 'lo', 'wh']);
+  const names = new Set(['yw', 'ii', 'Mn', 'Kr', 'xa', 'Su', 'Jn', 'em']);
   const functions = [];
   function visit(node) {
     if (!node || typeof node !== 'object') return;
@@ -26,22 +26,24 @@ function countdown(source = prepared) {
   let wall = 1_700_000_000_000, awake = 1000;
   const server = wall + 30_000;
   const env = vm.createContext({
-    Date: { now: () => wall }, performance: { now: () => awake },
-    S: { isLoggedIn: true, userInfo: { left_treasure_chest: server + 120_000, right_treasure_chest: server + 180_000 } },
-    Bn: { value: true }, Qt: { value: 0 }, Zt: { value: 0 }, or: { value: 0 }, rr: { value: 0 },
-    Or: 30 * 60_000,
+    Date: { now: () => wall }, performance: { now: () => awake }, console,
+    A: { isLoggedIn: true, userInfo: { id: 1, left_treasure_chest: server + 120_000, right_treasure_chest: server + 180_000 } },
+    In: 1, St: () => false, We: () => 'tok', tt: value => value,
+    zl: async () => ({ id: 1, left_treasure_chest: server + 400_000, right_treasure_chest: server + 180_000 }),
+    Kn: { value: true }, Kt: { value: 0 }, Xt: { value: 0 }, Dr: { value: 0 }, Fr: { value: 0 },
+    Qo: 30 * 60_000,
   });
-  vm.runInContext(`let Rl=null,sp=0,Wr=null,Yr=null;${functions.join('\n')}`, env);
+  vm.runInContext(`let Zl=null,Bp=0,cr=null,ur=null;${functions.join('\n')}`, env);
   return {
     env, server,
     advance(milliseconds, sleeping = false) { wall += milliseconds; if (!sleeping) awake += milliseconds; },
-    tick() { env.lo(); return [env.Qt.value, env.Zt.value]; },
+    tick() { env.Jn(); return [env.Kt.value, env.Xt.value]; },
   };
 }
 
 test('original chest clock reproduces the lost sleep interval', () => {
   const clock = countdown(original.source);
-  assert.equal(clock.env.Sy(clock.server), true);
+  assert.equal(clock.env.yw(clock.server), true);
   clock.advance(10_000);
   clock.advance(50_000, true);
   assert.deepEqual(clock.tick(), [110_000, 170_000]);
@@ -49,12 +51,12 @@ test('original chest clock reproduces the lost sleep interval', () => {
 
 test('server chest deadlines advance a full minute with only ten seconds awake', () => {
   const clock = countdown();
-  assert.equal(clock.env.Sy(clock.server), true);
+  assert.equal(clock.env.yw(clock.server), true);
   assert.deepEqual(clock.tick(), [120_000, 180_000]);
   clock.advance(10_000);
   clock.advance(50_000, true);
   assert.deepEqual(clock.tick(), [60_000, 120_000]);
-  assert.equal(clock.env.Us(), clock.server + 60_000);
+  assert.equal(clock.env.ii(), clock.server + 60_000);
   clock.advance(20_000);
   clock.advance(40_000, true);
   assert.deepEqual(clock.tick(), [0, 60_000]);
@@ -62,48 +64,58 @@ test('server chest deadlines advance a full minute with only ten seconds awake',
 
 test('newly started left and right chests include sleep and expire at zero', () => {
   const clock = countdown();
-  clock.env.Sy(clock.server);
-  clock.env.wh('left');
+  clock.env.yw(clock.server);
+  clock.env.em('left');
   clock.advance(60_000, true);
   assert.deepEqual(clock.tick(), [1_740_000, 120_000]);
-  clock.env.wh('right');
+  clock.env.em('right');
   clock.advance(10_000);
   clock.advance(50_000, true);
   assert.deepEqual(clock.tick(), [1_680_000, 1_740_000]);
   clock.advance(60 * 60_000, true);
   assert.deepEqual(clock.tick(), [0, 0]);
-  assert.equal(clock.env.or.value, 0);
-  assert.equal(clock.env.rr.value, 0);
+  assert.equal(clock.env.Dr.value, 0);
+  assert.equal(clock.env.Fr.value, 0);
+});
+
+test('post-activation cooldown refresh compares expired local deadlines against the wall clock', async () => {
+  const clock = countdown();
+  clock.env.yw(clock.server);
+  clock.env.em('left');
+  clock.advance(31 * 60_000, true);
+  clock.env.zl = async () => ({ id: 1, left_treasure_chest: clock.server + 40 * 60_000, right_treasure_chest: clock.server + 180_000 });
+  await clock.env.Su('tok', 1);
+  assert.deepEqual(clock.tick(), [9 * 60_000, 0]);
 });
 
 test('server resynchronization preserves local chest deadlines and login gates', () => {
   const clock = countdown();
-  assert.equal(clock.env.Sy(NaN), false);
-  assert.equal(clock.env.Sy(0), false);
-  clock.env.Sy(clock.server);
-  clock.env.wh('left');
+  assert.equal(clock.env.yw(NaN), false);
+  assert.equal(clock.env.yw(0), false);
+  clock.env.yw(clock.server);
+  clock.env.em('left');
   clock.advance(60_000, true);
-  clock.env.Sy(clock.server + 65_000);
+  clock.env.yw(clock.server + 65_000);
   assert.deepEqual(clock.tick(), [1_740_000, 115_000]);
-  clock.env.Bn.value = false;
+  clock.env.Kn.value = false;
   clock.advance(60_000, true);
   assert.deepEqual(clock.tick(), [1_740_000, 115_000]);
-  clock.env.Bn.value = true;
+  clock.env.Kn.value = true;
   assert.deepEqual(clock.tick(), [1_680_000, 55_000]);
-  clock.env.S.isLoggedIn = false;
+  clock.env.A.isLoggedIn = false;
   assert.deepEqual(clock.tick(), [0, 0]);
-  assert.equal(clock.env.or.value, 0);
-  assert.equal(clock.env.rr.value, 0);
+  assert.equal(clock.env.Dr.value, 0);
+  assert.equal(clock.env.Fr.value, 0);
 });
 
 test('unknown or duplicate upstream chest clocks stop preparation', () => {
   assert.throws(() => patchMacChestClock(''), /Original chest clock changed/);
-  assert.throws(() => patchMacChestClock(original.source.replace('Rl=o,sp=', 'Rl=o,other=')), /Original chest clock changed/);
+  assert.throws(() => patchMacChestClock(original.source.replace('Zl=r,Bp=', 'Zl=r,other=')), /Original chest clock changed/);
   assert.throws(() => patchMacChestClock(original.source + original.source));
 });
 
 test('rebuilt chest variable and function names preserve sleep-aware behavior', () => {
-  const aliases = { Sy: 'syncClock', Us: 'currentClock', lo: 'tickChests', wh: 'startChest', Rl: 'serverStamp', sp: 'clockBaseline' };
+  const aliases = { yw: 'syncClock', ii: 'currentClock', Su: 'refreshChests', Jn: 'tickChests', em: 'startChest', Zl: 'serverStamp', Bp: 'clockBaseline' };
   function rename(source, names) {
     const edits = new Map();
     function visit(node) {
@@ -120,8 +132,8 @@ test('rebuilt chest variable and function names preserve sleep-aware behavior', 
   }
   const patched = patchMacChestClock(rename(original.source, aliases));
   const clock = countdown(rename(patched, Object.fromEntries(Object.entries(aliases).map(([a, b]) => [b, a]))));
-  clock.env.Sy(clock.server);
-  clock.env.wh('left');
+  clock.env.yw(clock.server);
+  clock.env.em('left');
   clock.advance(60_000, true);
   assert.deepEqual(clock.tick(), [1_740_000, 120_000]);
 });

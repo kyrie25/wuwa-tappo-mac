@@ -8,7 +8,7 @@ Wuwa Tappo is a native Rust/Tauri app using the official regional frontend and a
 
 `scripts/inventory-contract.mjs` and `tests/contracts*.json` describe the unmodified regional frontend's native commands/events. A version change requires reviewing contract differences and reconciling native behavior before accepting new snapshots. Preparation fails explicitly when a required patch no longer matches. Compatible sync changes use reviewed PRs; incompatible changes remain drafts. Installer caches are size/SHA-256 verified and are never released as public assets. See [synchronization](SYNCHRONIZATION.md).
 
-Official 1.0.6 is accepted for both regions. The reviewed inventories cover the new random outfit and emote probability settings alongside the existing native bridge. The Settings and main windows use the existing Tauri event permissions for both updates. Regional resource, network and application metadata advance together. See [the 1.0.6 compatibility review](SYNCHRONIZATION.md#official-106-compatibility).
+Official 1.0.7 is accepted for both regions. The reviewed inventories cover multi-device login management and pet sleep/activation (`login-devices`), panel toggle queries, clean desktop restarts, Global URL-protocol checks, latest-version synchronization with Settings, and the updated login modal bridge. Regional resource, network and application metadata advance together. See [the 1.0.7 compatibility review](SYNCHRONIZATION.md#official-107-compatibility).
 
 ## English interface and app identity
 
@@ -63,6 +63,16 @@ In 1.0.4, the official SDK player-query wrappers forward the access token and us
 CN forced SDK reload removes the matching old SDK scripts and stale `#KrSDK` root before inserting the replacement; ordinary reuse and first loading preserve the DOM. The patch identifies the async reload function, its force parameter and tagged script insertion without assuming generated names. It requires one matching loader/insertion and stops on an unknown shape. Tests cover renamed symbols, in-flight reuse and the SDK renderer's stale-root behavior.
 
 `storage.rs` stores validated numeric counters separately by environment/account, with bounded values and atomic writes. `socket.rs` and `scripts/mac-websocket.js` provide native regional WebSocket connections. Official account, reward and multiplayer rules remain authoritative; local success is not a substitute for real-account testing.
+
+### Multi-device management, sleep activation, and 1.0.7 native bridge
+
+Official 1.0.7 adds account device limits, a `/login-devices` window for signing out other devices, and a sleeping pet state when another device becomes active:
+- `system.rs::login_device` implements `get_login_device` by hashing macOS `IOPlatformUUID` with the regional bundle identifier (`CC_SHA256`, truncated to 32 lowercase hex characters) so CN and Global keep separate, deterministic device IDs without exposing raw hardware UUIDs; if `IOPlatformUUID` is unavailable, a private `0o600` fallback file in `app_data_dir/device-id` is created. The display name comes from `scutil --get ComputerName` (falling back to `LocalHostName`, `hostname -s`, or `"Mac"`), trimmed to 32 Unicode scalar values.
+- `windows.rs` adds the `login-devices` auxiliary window (also authorized in `src-tauri/capabilities/desktop.json`) for `open_login_devices_window`, `get_login_devices_snapshot` (restricted to the `login-devices` window), and `close_login_devices_window`. Refreshing an existing window emits `login-devices-changed`; hiding or closing it clears the stored snapshot and any temporary removal ticket. `patchSessionBarriers` flushes pending cookies before opening `login-devices` or restarting.
+- `windows.rs` also implements `set_main_pet_sleeping`, `should_close_panel_on_toggle` (checking panel visibility and non-minimized state), `restart_desktop_app` (using `app.request_restart()` so `RunEvent::Exit` cleanup runs), `set_latest_app_version` / `get_latest_app_version` (emitting `cat-latest-app-version` and wired from `scripts/mac-updater.js`), and optional `keepPosition` handling in `resize_login_window_to_content`. `system.rs` handles `register_overseas_login_protocol` as a Global-only validation since `wuwa-buddy://` is statically declared in `Info.global.plist`.
+- `patchLoginReady` in `scripts/patch-frontend.mjs` now patches the inlined `listenLoginModalOpen` function in the entry bundle, and `patchMacChestClock` also patches the new post-activation chest cooldown refresh helper to `Date.now()` so expired local deadlines remain comparable after macOS sleep.
+
+Validation: Rust unit tests cover `IOPlatformUUID` parsing, region-isolated device ID derivation, fallback persistence, name truncation, and latest-version normalization; JavaScript tests verify all 67 runtime commands, 73 CN / 74 Global events, 30 HTTP endpoints, device API helpers, post-activation chest refresh, and `mac-updater.js` version publication in both regions. Multi-device login limit flows, real-account device sign-out/activation, and room moderation (`rk`/`rt`) remain hands-on acceptance checks.
 
 ### Reset App
 

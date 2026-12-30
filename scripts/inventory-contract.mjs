@@ -26,6 +26,8 @@ function commandContractsFor(clickCacheEnvironment) {
       request: object({ endpoint: string }), response: { anyOf: [{ type: 'null' }, object({ rid: number, currentVersion: string, version: string, date: optional(string), body: optional(string), rawJson: { type: 'object' } })] },
       notes: 'Recovered Windows contract: the original frontend constructs Update using rid. Mac preparation replaces this flow with a fork-release download dialog; Mac metadata must never be wrapped in Update.',
     },
+    close_login_devices_window: { request: { type: 'undefined' } },
+    close_update_window: { request: object({ rememberVersion: optional(boolean) }) },
     get_app_shortcuts: { response: shortcuts },
     set_app_shortcuts: { request: object({ config: shortcuts }) },
     set_shortcut_capture: { request: object({ active: boolean }) },
@@ -33,6 +35,9 @@ function commandContractsFor(clickCacheEnvironment) {
     get_boot_diagnostics: { response: object({ system: optional({ type: 'object' }), runtime: optional({ type: 'object' }), cpu: optional({ type: 'object' }), memory: optional({ type: 'object' }), gpus: optional({ type: 'array' }), display_names: optional({ type: 'array' }) }) },
     get_installed_app_locale: { request: object({ domestic: boolean }), response: string },
     get_installer_launch_mode: { response: object({ otaUpdate: boolean }) },
+    get_latest_app_version: { response: { anyOf: [{ type: 'null' }, string] } },
+    get_login_device: { response: { anyOf: [{ type: 'null' }, object({ device_id: string, device_name: string })] } },
+    get_login_devices_snapshot: { response: { anyOf: [{ type: 'null' }, { type: 'object' }] } },
     get_main_desktop_safe_area: { response: object({ insets, autoHideEdge: { anyOf: [{ type: 'null' }, { type: 'string', enum: ['left', 'top', 'right', 'bottom'] }] }, foregroundFullscreen: boolean }) },
     get_main_taskbar_insets: { response: insets },
     get_maintenance_notice_payload: { response: { anyOf: [{ type: 'null' }, { type: 'object' }] } },
@@ -52,19 +57,24 @@ function commandContractsFor(clickCacheEnvironment) {
     load_cumulative_click_count: { request: object({ environment }), response: object({ count: clickCount, cuid: string, environment }), notes: 'Frontend discards records whose environment differs. It compares cuid before reconciling a different account.' },
     load_key_press_count: { request: object({ environment }), response: clickCount },
     load_reset_click_archive: { request: object({ environment, cuid: string }), response: clickCount },
+    open_login_devices_window: { request: object({ payload: { type: 'object' } }) },
     open_login_window: { request: object({ intent: { type: 'string', default: 'login' }, compact: boolean }) },
     open_maintenance_notice: { request: object({ payload: { anyOf: [{ type: 'null' }, { type: 'object' }] } }) },
     open_panel_window: { request: object({ payload: object({ tab: { anyOf: [{ type: 'null' }, string] } }) }) },
     open_update_window: { request: object({ detail: { type: 'object' } }) },
     popup_main_dock_context_menu: { request: object({ x: number, y: number }), notes: 'Coordinates supplied by mouse contextmenu handler are local webview CSS pixels.' },
-    resize_login_window_to_content: { request: object({ payload: object({ width: number, height: number }) }) },
+    register_overseas_login_protocol: { request: { type: 'undefined' } },
+    resize_login_window_to_content: { request: object({ payload: object({ width: number, height: number, keepPosition: optional(boolean) }) }) },
     reset_local_data: { request: object({ environment, localCount: clickCount, cumulativeCount: { anyOf: [{ type: 'null' }, clickCount] }, cuid: string, failureMessage: string }) },
+    restart_desktop_app: { request: { type: 'undefined' } },
     run_network_diagnostics: { request: object({ region: { type: 'string', enum: ['CN', 'GLOBAL'] }, apiBase: string, assetsHost: { anyOf: [{ type: 'null' }, string] }, preRelease: boolean, runId: string }), response: object({ status: { type: 'string', enum: ['complete', 'already_collected'] }, resource_url: optional(string), resource_source: optional(string) }) },
     save_cumulative_click_count: { request: object({ count: clickCount, cuid: string, environment }) },
     save_key_press_count: { request: object({ count: clickCount, environment }), notes: 'Zero is intentional: force persistence is used when clearing pending clicks after successful report or account reconciliation.' },
     set_elevated_autostart: { request: object({ enabled: boolean }) },
+    set_latest_app_version: { request: object({ version: { anyOf: [{ type: 'null' }, string] } }), response: boolean },
     set_main_force_cursor_ignore: { request: object({ enabled: boolean }) },
     set_main_hit_region: { request: object({ payload: object({ regions: { type: 'array', items: region }, inputRegions: { type: 'array', items: region }, updateNativeInput: boolean, windowPassthrough: boolean, nativeInput: boolean }) }), notes: 'Regions are webview CSS pixels. memberId is numeric and must retain its type for strict room-member comparisons.' },
+    set_main_pet_sleeping: { request: object({ sleeping: boolean }) },
     set_main_swallow_mouse: { request: object({ enabled: boolean }) },
     set_main_window_content_bounds: { request: object({ payload: object({ width: number, height: number, x: optional(number), y: optional(number), skipPassthroughRefresh: boolean }) }) },
     set_main_window_fullscreen_shell: { request: object({ payload: optional(monitorBounds) }), notes: 'The display-switch recovery call supplies the target monitor bounds in physical pixels.' },
@@ -72,6 +82,7 @@ function commandContractsFor(clickCacheEnvironment) {
     set_native_input_cursor: { request: object({ kind: string }) },
     set_overlay_cursor: { request: object({ kind: string }) },
     set_panel_window_collapsed: { request: object({ payload: object({ collapsed: boolean }) }) },
+    should_close_panel_on_toggle: { request: { type: 'undefined' }, response: boolean },
     start_silent_nsis_install: { request: object({ payload: { type: 'object' } }) },
     start_silent_nsis_uninstall: { request: object({ payload: object({ deleteUserData: boolean }) }) },
     sync_native_menu: { request: object({ labels: object(Object.fromEntries(['openBag', 'openAtlas', 'openExchange', 'openRoom', 'hidePet', 'showPet', 'trayOpenSettings', 'dockSettings', 'windowSize', 'windowPassthrough', 'windowOpacity', 'gameMode', 'restart', 'quit', 'trayTooltip'].map(key => [key, string]))), petDockVisible: boolean, petScale: number, windowOpacity: number, windowPassthrough: boolean, gameMode: boolean }) },
@@ -93,6 +104,7 @@ const nativeEventContracts = {
   'deep-link://new-url': { payload: { type: 'array', items: string }, notes: 'Global OAuth expects wuwa-buddy:// callback URLs; preserve URL query parameters for frontend state validation.' },
   'cat-native-network-status-changed': { payload: object({ internetAccess: boolean }) },
   'cat-force-update-lock': { payload: boolean },
+  'cat-latest-app-version': { payload: { anyOf: [{ type: 'null' }, string] } },
   'cat-login-overlay': { payload: object({ open: boolean }) },
   'dock-open-panel': { payload: string },
   'panel-open-tab': { payload: string },
@@ -114,7 +126,7 @@ nativeEventContracts['cat-settings-pet-scale'] = { payload: object({ petScale: n
 nativeEventContracts['cat-settings-locale'] = { payload: object({ locale: string }) };
 nativeEventContracts['cat-settings-random-emote-probability'] = { payload: object({ percent: { type: 'integer', minimum: 0, maximum: 50 } }) };
 nativeEventContracts['cat-settings-random-outfit'] = { payload: object({ randomCharacter: boolean, randomAccessory: boolean }) };
-for (const name of ['about-open', 'oss-notice-open', 'tray-quit', 'tray-restart', 'tray-toggle-pet-visibility', 'tray-toggle-window-passthrough', 'tray-toggle-game-mode', 'update-modal-open', 'cat-auth-login-success', 'cat-auth-logout', 'cat-panel-window-closed', 'cat-panel-request-login', 'cat-persist-clicks-before-exit', 'cat-persist-clicks-done', 'cat-flush-clicks-before-logout', 'cat-flush-clicks-done', 'cat-disconnect-socket-before-exit', 'cat-disconnect-socket-done']) nativeEventContracts[name] = { payload: { type: 'undefined' } };
+for (const name of ['about-open', 'oss-notice-open', 'tray-quit', 'tray-restart', 'tray-toggle-pet-visibility', 'tray-toggle-window-passthrough', 'tray-toggle-game-mode', 'update-modal-open', 'cat-auth-login-success', 'cat-auth-logout', 'cat-device-sleep', 'login-devices-changed', 'cat-panel-window-closed', 'cat-panel-request-login', 'cat-persist-clicks-before-exit', 'cat-persist-clicks-done', 'cat-flush-clicks-before-logout', 'cat-flush-clicks-done', 'cat-disconnect-socket-before-exit', 'cat-disconnect-socket-done']) nativeEventContracts[name] = { payload: { type: 'undefined' } };
 
 function children(node) {
   return Object.values(node).flatMap(value => Array.isArray(value) ? value : [value])

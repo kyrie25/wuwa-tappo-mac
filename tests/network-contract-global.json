@@ -1,12 +1,12 @@
 {
   "schemaVersion": 2,
-  "application": "WuwaTappo-global 1.0.6",
+  "application": "WuwaTappo-global 1.0.7",
   "region": "GLOBAL",
   "source": {
-    "main": "index-0FdLwWnc.js",
-    "room": "index-Cacuf2dR.js",
-    "login": "index-0FdLwWnc.js",
-    "loginView": "login-B2dzVNZs.js"
+    "main": "index-BGymtiA_.js",
+    "room": "index-B5s3Sf1C.js",
+    "login": "index-BGymtiA_.js",
+    "loginView": "login-DDL3m0Pp.js"
   },
   "http": {
     "baseUrl": "https://api-wutheringwaves-wuwatappo.kurogames-global.com",
@@ -58,6 +58,38 @@
           "serverId",
           "is_domestic"
         ]
+      },
+      {
+        "method": "POST",
+        "path": "/api/frontend/user/devices/activate",
+        "parameters": []
+      },
+      {
+        "method": "POST",
+        "path": "/api/frontend/user/devices/update",
+        "parameters": [
+          "device_id",
+          "device_name"
+        ]
+      },
+      {
+        "method": "POST",
+        "path": "/api/frontend/user/devices/remove",
+        "parameters": [
+          "device_id"
+        ]
+      },
+      {
+        "method": "POST",
+        "path": "/api/frontend/user/devices/remove",
+        "parameters": [
+          "device_id"
+        ]
+      },
+      {
+        "method": "GET",
+        "path": "/api/frontend/user/devices",
+        "parameters": []
       },
       {
         "method": "POST",
@@ -296,6 +328,8 @@
       "rj",
       "rl",
       "ro",
+      "rk",
+      "rt",
       "rs",
       "rd",
       "rc",
@@ -339,9 +373,9 @@
       "installerUrl",
       "requiresManualDownload"
     ],
-    "windowsInstallerFilename": "WuwaTappo-global_1.0.6_x64-setup.exe",
-    "windowsInstallerUrl": "https://wutheringwaves-wuwatappo.kurogames-global.com/app/913ef0c2-3449-4d82-89cd-cd345f3e749b/WuwaTappo-global_1.0.6_x64-setup.exe",
-    "updateVersion": "1.0.6"
+    "windowsInstallerFilename": "WuwaTappo-global_1.0.7_x64-setup.exe",
+    "windowsInstallerUrl": "https://wutheringwaves-wuwatappo.kurogames-global.com/app/696753ff-7f43-4320-bb3d-661c9755b6cd/WuwaTappo-global_1.0.7_x64-setup.exe",
+    "updateVersion": "1.0.7"
   },
   "nativeNetwork": {
     "event": "cat-native-network-status-changed",

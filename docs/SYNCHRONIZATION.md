@@ -53,6 +53,19 @@ Both official 1.0.6 installers passed extraction and introduced two frontend eve
 
 The regional network contracts now include the official outfit-preset edit request. The compatibility checks use the extracted 1.0.6 bundles to validate both settings payloads, the preset request and the existing Mac login and updater adaptations. Editing presets on a real account remains a hands-on check.
 
+## Official 1.0.7 compatibility
+
+Both official 1.0.7 installers passed extraction and added ten native runtime commands, three events, one route (`/login-devices`), five device-management API endpoints, and two room Socket.IO events (`rk`, `rt`):
+
+| Contract | Additions |
+| --- | --- |
+| Native commands | `get_login_device`, `open_login_devices_window`, `close_login_devices_window`, `get_login_devices_snapshot`, `set_main_pet_sleeping`, `should_close_panel_on_toggle`, `set_latest_app_version`, `get_latest_app_version`, `register_overseas_login_protocol`, `restart_desktop_app` |
+| Events | `cat-device-sleep`, `cat-latest-app-version`, `login-devices-changed` |
+
+The Mac backend derives a stable, region-isolated, privacy-preserving 32-hex device ID from macOS `IOPlatformUUID` (hashed with the regional bundle identifier, with a private per-region fallback file) and reads the computer name via `scutil`. It adds the `login-devices` window capability and clears stored snapshots (including temporary removal tickets) when the window closes. `should_close_panel_on_toggle` reports whether the panel window is visible and unminimized, `set_main_pet_sleeping` records sleep state, `restart_desktop_app` requests a clean Tauri restart so exit cleanup runs, and `register_overseas_login_protocol` validates the Global edition where `wuwa-buddy://` is already declared in `Info.plist`. `set_latest_app_version` / `get_latest_app_version` synchronize the Mac updater's discovered release version with Settings.
+
+Frontend preparation adapts `patchLoginReady` for the inlined `listenLoginModalOpen` bridge, extends `patchSessionBarriers` to flush session state before opening the device-list window or restarting, and extends `patchMacChestClock` to the new post-activation chest cooldown refresh helper so local chest deadlines stay wall-clock consistent after sleep. Real-account multi-device sign-out, device activation, and room moderation (`rk`/`rt`) remain hands-on acceptance checks. See [the macOS adaptation record](MAC_PORT.md).
+
 ## Automatic compatible updates
 
 After extraction, Sync compares the full observed frontend inventory with its accepted regional fixture. Only the version field may differ. Changed commands, events, call sites, runtime constants or other inventory data require review; automation does not accept those changes. Official version rollbacks also require review.

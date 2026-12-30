@@ -26,6 +26,7 @@ use tauri::{
 pub const COMMANDS: &[&str] = &[
     "apply_main_window_position",
     "close_about_window",
+    "close_login_devices_window",
     "close_login_window",
     "close_oss_notice_window",
     "close_panel_window",
@@ -34,6 +35,8 @@ pub const COMMANDS: &[&str] = &[
     "exit_app",
     "finish_main_window_monitor_switch",
     "get_app_update_detail",
+    "get_latest_app_version",
+    "get_login_devices_snapshot",
     "get_main_desktop_safe_area",
     "get_main_display_monitor",
     "get_main_taskbar_insets",
@@ -43,6 +46,7 @@ pub const COMMANDS: &[&str] = &[
     "hide_toast_overlay",
     "is_force_update_locked",
     "open_about_window",
+    "open_login_devices_window",
     "open_login_window",
     "open_maintenance_notice",
     "open_oss_notice_window",
@@ -51,8 +55,11 @@ pub const COMMANDS: &[&str] = &[
     "popup_main_dock_context_menu",
     "raise_panel_window_above_pets",
     "resize_login_window_to_content",
+    "restart_desktop_app",
+    "set_latest_app_version",
     "set_main_force_cursor_ignore",
     "set_main_hit_region",
+    "set_main_pet_sleeping",
     "set_main_skip_taskbar",
     "set_main_swallow_mouse",
     "set_main_window_content_bounds",
@@ -61,6 +68,7 @@ pub const COMMANDS: &[&str] = &[
     "set_native_input_cursor",
     "set_overlay_cursor",
     "set_panel_window_collapsed",
+    "should_close_panel_on_toggle",
     "show_toast_overlay",
     "sync_aux_windows_to_main_monitor",
     "sync_main_window_to_current_monitor",
@@ -76,7 +84,10 @@ pub struct WindowState {
     cursor_ignored: AtomicBool,
     /// Desired Dock-hidden state from `set_main_skip_taskbar` / `ensure_main_taskbar_icon`.
     skip_taskbar: AtomicBool,
+    pet_sleeping: AtomicBool,
     update: Mutex<Value>,
+    latest_app_version: Mutex<Option<String>>,
+    login_devices: Mutex<Option<Value>>,
     maintenance: Mutex<Option<Value>>,
     panel_collapsed: Mutex<bool>,
     pending_login: Mutex<Option<Value>>,
@@ -312,6 +323,11 @@ fn build_window(
                         eprintln!("Login close event failed: {error}");
                     }
                 }
+                if label == "login-devices" {
+                    if let Ok(mut snapshot) = app.state::<WindowState>().login_devices.lock() {
+                        *snapshot = None;
+                    }
+                }
             }
         }
     });
@@ -461,7 +477,25 @@ fn close(app: &AppHandle, label: &str) -> Result<Value, String> {
         app.emit("cat-login-overlay", json!({"open": false}))
             .map_err(err)?;
     }
+    if label == "login-devices" {
+        *app.state::<WindowState>().login_devices.lock().map_err(err)? = None;
+    }
     Ok(Value::Null)
+}
+
+fn normalize_latest_version(args: &Value) -> Result<Option<String>, String> {
+    match args.get("version") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_owned()))
+            }
+        }
+        Some(_) => Err("Latest app version must be a string or null".into()),
+    }
 }
 
 struct DockActivationObserver {
@@ -688,12 +722,44 @@ pub fn dispatch(
             let (w, _) = show_aux(app, "update", "/update", (600., 500.))?;
             w.emit("maintenance-notice-open", notice).map_err(err)?;
         }
+        "open_login_devices_window" => {
+            let snapshot = payload(args);
+            if !snapshot.is_object() {
+                return Err("Login devices payload must be an object".into());
+            }
+            *state.login_devices.lock().map_err(err)? = Some(snapshot.clone());
+            let (w, existed) = show_aux(app, "login-devices", "/login-devices", (500., 520.))?;
+            if existed {
+                w.emit("login-devices-changed", ()).map_err(err)?;
+            }
+        }
+        "get_login_devices_snapshot" => {
+            if label != "login-devices" {
+                return Err("Login devices snapshot requires the login-devices window".into());
+            }
+            return Ok(state
+                .login_devices
+                .lock()
+                .map_err(err)?
+                .clone()
+                .unwrap_or(Value::Null));
+        }
+        "close_login_devices_window" => return close(app, "login-devices"),
         "close_about_window" => return close(app, "about"),
         "close_oss_notice_window" => return close(app, "oss-notice"),
         "close_login_window" => return close(app, "login"),
         "close_panel_window" => return close(app, "panel"),
         "close_update_window" => return close(app, "update"),
         "get_app_update_detail" => return Ok(state.update.lock().map_err(err)?.clone()),
+        "set_latest_app_version" => {
+            let latest = normalize_latest_version(args)?;
+            *state.latest_app_version.lock().map_err(err)? = latest.clone();
+            app.emit("cat-latest-app-version", latest).map_err(err)?;
+            return Ok(json!(true));
+        }
+        "get_latest_app_version" => {
+            return Ok(json!(state.latest_app_version.lock().map_err(err)?.clone()));
+        }
         "get_maintenance_notice_payload" => {
             return Ok(state
                 .maintenance
@@ -724,8 +790,27 @@ pub fn dispatch(
             let w = app
                 .get_webview_window("login")
                 .ok_or("Login window is unavailable")?;
+            let keep_position = p
+                .get("keepPosition")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             w.set_size(LogicalSize::new(width, height)).map_err(err)?;
-            center_on_main(app, &w)?;
+            if !keep_position {
+                center_on_main(app, &w)?;
+            }
+        }
+        "should_close_panel_on_toggle" => {
+            let visible = app.get_webview_window("panel").is_some_and(|w| {
+                w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false)
+            });
+            return Ok(json!(visible));
+        }
+        "set_main_pet_sleeping" => {
+            let sleeping = args
+                .get("sleeping")
+                .and_then(Value::as_bool)
+                .ok_or("Missing sleeping state")?;
+            state.pet_sleeping.store(sleeping, Ordering::Release);
         }
         "raise_panel_window_above_pets" => {
             let w = app
@@ -899,6 +984,10 @@ pub fn dispatch(
                 number(args, "x")?,
                 number(args, "y")?,
             )
+        }
+        "restart_desktop_app" => {
+            state.stop.store(true, Ordering::Release);
+            app.request_restart();
         }
         "exit_app" => {
             state.stop.store(true, Ordering::Release);
@@ -1322,5 +1411,23 @@ mod tests {
             NSApplicationActivationPolicy::Prohibited,
             true
         ));
+    }
+
+    #[test]
+    fn latest_app_version_normalizes_strings_and_nulls() {
+        assert_eq!(normalize_latest_version(&json!({})).unwrap(), None);
+        assert_eq!(
+            normalize_latest_version(&json!({ "version": null })).unwrap(),
+            None
+        );
+        assert_eq!(
+            normalize_latest_version(&json!({ "version": "   " })).unwrap(),
+            None
+        );
+        assert_eq!(
+            normalize_latest_version(&json!({ "version": " 1.0.7-mac.1 " })).unwrap(),
+            Some("1.0.7-mac.1".into())
+        );
+        assert!(normalize_latest_version(&json!({ "version": 107 })).is_err());
     }
 }

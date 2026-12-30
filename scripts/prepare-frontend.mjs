@@ -28,7 +28,7 @@ const updateBackgrounds = assetNames.filter(name => /^update-bg-[\w-]+\.jpg$/.te
 if (updateBackgrounds.length !== 1) throw new Error('Expected one original update dialog background. Reconcile the upstream version before building.');
 const original = files.get(entry);
 if (!original?.includes(`const APP_REGION="${profile.region}"`)) throw new Error(`Expected official ${profile.region} frontend.`);
-let main = patchMacUpdater(original);
+let main = patchLoginReady(patchMacUpdater(original));
 main = profile.region === 'CN' ? patchDomesticSdkUrls(main) : patchGlobalAuthListener(main);
 files.set(entry, patchSessionBarriers(main, profile.id === 'cn' ? 1 : 2));
 
@@ -39,7 +39,6 @@ function patchOne(description, matches, patch, collection = files) {
   collection.set(name, patch(content));
 }
 
-patchOne('modal event bridge', name => /\/modalBridge-[^/]+\.js$/.test(name), patchLoginReady);
 patchOne('update feedback view', (_, content) => /\.value=[$\w]+\("setting_version_check_failed"\)/.test(content), patchMacUpdateFeedback);
 patchOne('About view', (_, content) => /t=[$\w]+\(\(\)=>k\("about_content"\)/.test(content), content => patchMacAbout(content, profile.region));
 patchOne('display switch view', name => /\/switchDisplayMonitor-[\w-]+\.js$/.test(name), patchMacDisplaySwitch);
