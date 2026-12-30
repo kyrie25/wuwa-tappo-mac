@@ -123,6 +123,8 @@
           ? `Installed: v${build.forkVersion}` : `Development build · official resources v${build.resourceVersion}`;
       });
       const [info] = await Promise.all([request, identity]);
+      const latest = info.status === 'available' ? info.release?.version ?? null : null;
+      Promise.resolve(invoke('set_latest_app_version', { version: latest })).catch(() => {});
       if (interactive) render(info);
       if (info.status === 'upToDate') return { kind: 'none', currentVersion: info.currentVersion };
       return { kind: 'external', message: info.release ? `Latest release: v${info.release.version}. Open the update dialog to install or download it.` : 'No published Mac release is available.' };

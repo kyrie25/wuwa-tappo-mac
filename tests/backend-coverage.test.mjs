@@ -24,6 +24,8 @@ test('session flush barriers cover both SDK invoke wrappers without changing nat
   assert.ok(result.includes('cat-auth-login-success'));
   assert.ok(result.includes('cat-auth-logout'));
   assert.ok(result.includes('open_login_window'));
+  assert.ok(result.includes('open_login_devices_window'));
+  assert.ok(result.includes('restart_desktop_app'));
   assert.ok(!result.includes('__TAURI_INTERNALS__.invoke='));
 });
 
@@ -32,10 +34,12 @@ test('unknown upstream wrapper versions fail the build instead of dropping the b
 });
 
 test('first login waits for the Vue modal listener rather than a page-load timer', () => {
-  const result=patchLoginReady('function N(n){return o(u,t=>{n(t.payload??{})})}');
-  assert.ok(result.indexOf('await o(u,')<result.indexOf('invoke("login_window_ready")'));
-  assert.ok(result.includes('return unlisten'));
-  assert.throws(()=>patchLoginReady(''),/listener bridge changed/);
+  for (const fn of ['listen', 'listen$1']) {
+    const result = patchLoginReady(`function listenLoginModalOpen(e){return ${fn}(LOGIN_MODAL_OPEN_EVENT,t=>{e(t.payload??{})})}`);
+    assert.ok(result.indexOf(`await ${fn}(LOGIN_MODAL_OPEN_EVENT,`) < result.indexOf('invoke("login_window_ready")'));
+    assert.ok(result.includes('return unlisten'));
+  }
+  assert.throws(() => patchLoginReady(''), /listener bridge changed/);
 });
 
 test('CN SDK script and stylesheet use HTTPS from the local Tauri origin', () => {

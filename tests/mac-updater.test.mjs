@@ -54,6 +54,9 @@ test('available updates show both fork revisions, escaped HTML notes and explici
   const view = runtime(() => available);
   const result = await view.check({ interactive: true });
   assert.equal(result.kind, 'external');
+  assert.deepEqual(JSON.parse(JSON.stringify(view.calls.find(c => c.command === 'set_latest_app_version'))), {
+    command: 'set_latest_app_version', args: { version: '1.0.3-mac.4' },
+  });
   assert.equal(view.dialog.open, true);
   assert.match(view.fields.get('installed').textContent, /1.0.3-mac.3/);
   assert.match(view.fields.get('status').textContent, /1.0.3-mac.4/);

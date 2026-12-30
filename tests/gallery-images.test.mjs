@@ -34,7 +34,7 @@ function panelHost(source, host) {
 }
 
 function imageResolver() {
-  const names = new Set(['resolveBagAppearanceImageUrl', 'toCatalogAssetType', 'resolveAppearanceAtlasUrl', 'getAppearanceAtlasById', 'atlasTypeToAssetType', 'buildAssetUrl', 'isLocalRoleAssetsHost', 'resolveLocalRoleAssetUrl', 'bagAppearanceAssetPath', 'appearanceAssetPath', 'resolveAppearanceAssetFolder']);
+  const names = new Set(['resolveBagAppearanceImageUrl', 'resolveCatalogThumbnailUrl', 'toCatalogAssetType', 'resolveAppearanceAtlasUrl', 'getAppearanceAtlasById', 'atlasTypeToAssetType', 'buildAssetUrl', 'isLocalRoleAssetsHost', 'resolveLocalRoleAssetUrl', 'bagAppearanceAssetPath', 'appearanceAssetPath', 'resolveAppearanceAssetFolder']);
   const functions = nodes(main.source, node => node.type === 'FunctionDeclaration' && names.has(node.id.name));
   assert.equal(functions.length, names.size);
   const env = vm.createContext({

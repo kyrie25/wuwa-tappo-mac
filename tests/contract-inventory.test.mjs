@@ -11,10 +11,10 @@ import { contract, profile, root, assetDirectory } from './frontend-context.mjs'
 const runtimeCommands = contract.commands.filter(item => item.kind === 'application' && item.scopes.includes('application-runtime'));
 
 test('selected region runtime and Windows installer have separate exhaustive inventories', () => {
-  assert.equal(runtimeCommands.length, 57);
+  assert.equal(runtimeCommands.length, 67);
   assert.equal(contract.commands.filter(item => item.kind === 'application' && item.scopes.includes('windows-installer')).length, profile.id === 'cn' ? 9 : 11);
   assert.equal(contract.commands.filter(item => item.kind === 'plugin').length, profile.id === 'cn' ? 116 : 120);
-  assert.equal(contract.events.length, profile.id === 'cn' ? 70 : 71);
+  assert.equal(contract.events.length, profile.id === 'cn' ? 73 : 74);
   assert.equal(contract.sourceApplication.region, profile.region);
   assert.equal(contract.sourceApplication.version, JSON.parse(fs.readFileSync(path.join(root, profile.upstreamLock), 'utf8')).version);
   assert.equal(Object.hasOwn(contract.runtimeConstants, 'authCallbackScheme'), profile.id === 'global');
@@ -79,7 +79,8 @@ test('official gamepad consumer counts once, keeps feedback and attempts an emot
   assert.deepEqual(event.callSites[0].payloadReads, []);
   assert.ok(contract.bootContract.inputRegistration.includes(event.name));
   const site = event.callSites[0];
-  const source = fs.readFileSync(path.join(assetDirectory, site.file), 'utf8').slice(...site.charRange);
+  const fileSource = fs.readFileSync(path.join(assetDirectory, site.file), 'utf8');
+  const source = fileSource.slice(...site.charRange);
   assert.equal(source, site.source);
   const callback = parse(source, { ecmaVersion: 'latest' }).body[0].expression.arguments[1];
   const expression = callback.body.body[0].expression;
@@ -87,21 +88,33 @@ test('official gamepad consumer counts once, keeps feedback and attempts an emot
   assert.equal(expression.left.operator, '||');
   assert.equal(expression.right.expressions.length, 3);
   const [count, feedback, randomEmote] = expression.right.expressions;
-  assert.equal(count.callee.property.name, 'incrementLocalClickCount');
-  for (const [firstGuard, secondGuard, expected] of [[false, false, 1], [true, false, 0], [false, true, 0], [true, true, 0]]) {
+  assert.equal(count.type, 'CallExpression');
+  assert.equal(count.callee.type, 'Identifier');
+  const helperPattern = new RegExp(`function ${count.callee.name.replace(/[$]/g, '\\$&')}\\(\\)\\{([$\\w]+)\\.value\\|\\|([$\\w]+)\\.incrementLocalClickCount\\(\\)\\}`);
+  const helperMatch = fileSource.match(helperPattern);
+  assert.ok(helperMatch, 'Gamepad click helper must guard sleeping state before incrementing local click count');
+  const [, sleepRef, storeName] = helperMatch;
+  for (const [firstGuard, secondGuard, sleeping, expectedCounts, expectedFeedback] of [
+    [false, false, false, 1, 1],
+    [false, false, true, 0, 1],
+    [true, false, false, 0, 0],
+    [false, true, false, 0, 0],
+    [true, true, false, 0, 0],
+  ]) {
     let counts = 0, claps = 0, emoteAttempts = 0;
-    const handler = vm.runInNewContext(source, {
+    const handler = vm.runInNewContext(`${helperMatch[0]};${source}`, {
       [site.callee]: (name, listener) => { assert.equal(name, event.name); return listener; },
       [expression.left.left.callee.name]: () => firstGuard,
       [expression.left.right.name]: secondGuard,
-      [count.callee.object.name]: { incrementLocalClickCount() { counts += 1; } },
+      [sleepRef]: { value: sleeping },
+      [storeName]: { incrementLocalClickCount() { counts += 1; } },
       [feedback.callee.name]: () => { claps += 1; },
       [randomEmote.callee.name]: () => { emoteAttempts += 1; },
     });
     handler();
-    assert.equal(counts, expected);
-    assert.equal(claps, expected);
-    assert.equal(emoteAttempts, expected);
+    assert.equal(counts, expectedCounts);
+    assert.equal(claps, expectedFeedback);
+    assert.equal(emoteAttempts, expectedFeedback);
   }
 });
 
@@ -137,6 +150,12 @@ test('settings and monitor events preserve their object payload envelopes', () =
   assert.equal(fullscreenShell.request.properties.payload.optional, true);
   assert.ok(fullscreenShell.callSites.some(site => site.arguments.properties?.payload?.properties.width));
   assert.equal(contract.bootContract.routes.toast, '/toast');
+  assert.equal(contract.bootContract.routes.loginDevices, '/login-devices');
+  assert.deepEqual(find('cat-device-sleep'), { type: 'undefined' });
+  assert.deepEqual(find('login-devices-changed'), { type: 'undefined' });
+  assert.deepEqual(find('cat-latest-app-version'), { anyOf: [{ type: 'null' }, { type: 'string' }] });
+  assert.equal(runtimeCommands.find(command => command.name === 'set_main_pet_sleeping').request.properties.sleeping.type, 'boolean');
+  assert.equal(runtimeCommands.find(command => command.name === 'should_close_panel_on_toggle').response.type, 'boolean');
 });
 
 test('AST inventory resolves short imports and dynamic destructuring without following shadowed names', () => {

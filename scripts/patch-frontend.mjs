@@ -4,7 +4,7 @@ export function patchSessionBarriers(source, expected = 2) {
     /async function (invoke(?:\$\d+)?)\(e,t=\{\},n\)\{return window\.__TAURI_INTERNALS__\.invoke\(e,t,n\)\}/g,
     (_, name) => {
       changes += 1;
-      return `async function ${name}(e,t={},n){if(e==="open_login_window"||e==="open_panel_window"||e==="plugin:event|emit"&&(t.event==="cat-auth-login-success"||t.event==="cat-auth-logout"))await window.__WUWATAPPO_SESSION__?.flush();return window.__TAURI_INTERNALS__.invoke(e,t,n)}`;
+      return `async function ${name}(e,t={},n){if(e==="open_login_window"||e==="open_panel_window"||e==="open_login_devices_window"||e==="restart_desktop_app"||e==="plugin:event|emit"&&(t.event==="cat-auth-login-success"||t.event==="cat-auth-logout"))await window.__WUWATAPPO_SESSION__?.flush();return window.__TAURI_INTERNALS__.invoke(e,t,n)}`;
     },
   );
   if (changes !== expected) throw new Error(`Expected ${expected} original Tauri invoke wrappers, found ${changes}. Reconcile the app version before building.`);
@@ -12,10 +12,11 @@ export function patchSessionBarriers(source, expected = 2) {
 }
 
 export function patchLoginReady(source) {
-  const original='function N(n){return o(u,t=>{n(t.payload??{})})}';
-  const replacement='async function N(n){const unlisten=await o(u,t=>{n(t.payload??{})});await window.__TAURI_INTERNALS__.invoke("login_window_ready");return unlisten}';
-  if(source.split(original).length!==2) throw new Error('Original login listener bridge changed; reconcile modal readiness before building.');
-  return source.replace(original,replacement);
+  const pattern = /function (listenLoginModalOpen)\(([$\w]+)\)\{return (listen(?:\$\d+)?)\(LOGIN_MODAL_OPEN_EVENT,([$\w]+)=>\{\2\(\4\.payload\?\?\{\}\)\}\)\}/g;
+  const matches = [...source.matchAll(pattern)];
+  if (matches.length !== 1) throw new Error('Original login listener bridge changed; reconcile modal readiness before building.');
+  return source.replace(pattern, (_, name, cb, listenFn, event) =>
+    `async function ${name}(${cb}){const unlisten=await ${listenFn}(LOGIN_MODAL_OPEN_EVENT,${event}=>{${cb}(${event}.payload??{})});await window.__TAURI_INTERNALS__.invoke("login_window_ready");return unlisten}`);
 }
 
 export function patchDomesticSdkUrls(source) {
@@ -216,13 +217,15 @@ export function patchMacChestClock(source) {
   const stamp = assignments[0].left.name, baseline = assignments[1].left.name;
   if (!stamp || !baseline) fail();
   const current = one(node => text(node).includes(`return ${stamp}===null?Date.now():${stamp}+(performance.now()-${baseline})`));
+  const refresh = one(node => text(node).includes('[chest] cooldown refresh failed')
+    && text(node).includes('performance.now()') && text(node).includes(`${current.id.name}()`));
   const tick = one(node => text(node).includes('userInfo?.left_treasure_chest')
     && text(node).includes('userInfo?.right_treasure_chest') && text(node).includes('performance.now()'));
   const restart = one(node => node.body.body[0]?.declarations?.[0]?.init?.type === 'BinaryExpression'
     && text(node.body.body[0]).includes('performance.now()+') && text(node).includes('==="left"') && text(node).includes('.value='));
   if (!text(tick).includes(`${current.id.name}()`)) fail();
   const clocks = [];
-  for (const target of [sync, current, tick, restart]) {
+  for (const target of [sync, current, refresh, tick, restart]) {
     const calls = [];
     visit(target.body, node => {
       if (node.type === 'CallExpression' && node.arguments.length === 0

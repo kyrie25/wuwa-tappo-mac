@@ -75,9 +75,24 @@ test('countdown bubble patch pre-bakes the dark-outline alpha mask and drops the
   assert.throws(() => bakeDarkOutlineMaskPng('not-a-png', new Array(20).fill(0)), /base64 PNG/);
 });
 
+async function findCss(predicate) {
+  const dir = path.join(root, profile.frontendDir, 'assets');
+  const names = (await readdir(dir)).filter(name => name.endsWith('.css')).sort();
+  for (const name of names) {
+    const content = await readFile(path.join(dir, name), 'utf8');
+    if (predicate(content)) {
+      return {
+        name,
+        source: content,
+        prepared: await readFile(path.join(root, profile.preparedDir, 'assets', name), 'utf8'),
+      };
+    }
+  }
+  throw new Error('Matching CSS asset not found');
+}
+
 test('countdown CSS removes drop-shadow filter and continuous stroke-dasharray transition', async () => {
-  const css = await readFile(path.join(root, profile.frontendDir, 'assets', 'index-DgN7tvXV.css'), 'utf8');
-  const preparedCss = await readFile(path.join(root, profile.preparedDir, 'assets', 'index-DgN7tvXV.css'), 'utf8');
+  const { source: css, prepared: preparedCss } = await findCss(content => content.includes('.reward-countdown .reward-countdown__progress{'));
   assert.ok(css.includes('filter:drop-shadow(0 0 1px #fed291)'));
   assert.ok(css.includes('transition:stroke-dasharray .9s linear'));
   assert.ok(preparedCss.includes('.reward-countdown .reward-countdown__progress{position:absolute;inset:0}'));
@@ -88,8 +103,7 @@ test('countdown CSS removes drop-shadow filter and continuous stroke-dasharray t
 });
 
 test('bundled @font-face rules switch to CoreText local() names and stage .woff2 fonts out of frontend assets', async () => {
-  const sourceCss = await readFile(path.join(root, profile.frontendDir, 'assets', 'index-DgN7tvXV.css'), 'utf8');
-  const preparedCss = await readFile(path.join(root, profile.preparedDir, 'assets', 'index-DgN7tvXV.css'), 'utf8');
+  const { source: sourceCss, prepared: preparedCss } = await findCss(content => content.includes('@font-face{'));
   assert.equal((sourceCss.match(/@font-face\{[^}]+\}/g) ?? []).length, 12);
   assert.equal(preparedCss.includes('.woff2'), false);
   const rules = preparedCss.match(/@font-face\{[^}]+\}/g) ?? [];
@@ -214,7 +228,7 @@ test('EmotionMenu animation loop stays idle on mount, wakes on interaction, and 
 
   // Bind render helpers and symbol constants referenced in the render return expression
   const renderSection = setupSource.slice(setupSource.lastIndexOf('return '));
-  for (const id of new Set([...renderSection.matchAll(/\b([A-Za-z_$][\w$]*)\(/g)].map(m => m[1]))) {
+  for (const id of new Set([...renderSection.matchAll(/(?<![A-Za-z0-9_$])([A-Za-z_$][\w$]*)\(/g)].map(m => m[1]))) {
     if (!(id in env) && !['addEventListener', 'removeEventListener', 'cancelAnimationFrame', 'clear', 'values'].includes(id)) {
       env[id] = (...args) => {
         if (args[0] === 'button' && args[1]?.onPointerdown) vnodeMap.push(args[1]);

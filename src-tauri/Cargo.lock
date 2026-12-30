@@ -5672,7 +5672,7 @@ dependencies = [
 
 [[package]]
 name = "wuwatappo-mac"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "block2",
  "futures-util",
